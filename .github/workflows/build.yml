@@ -1,0 +1,24 @@
+name: Build ASI
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with: { arch: x86 }
+      - name: Fetch Plugin-SDK
+        run: git clone --recursive https://github.com/DK22Pac/plugin-sdk.git ..\plugin-sdk
+      - name: Build Plugin-SDK (SA, Win32)
+        run: |
+          echo "PLUGIN_SDK_DIR=$env:GITHUB_WORKSPACE\..\plugin-sdk" >> $env:GITHUB_ENV
+          msbuild ..\plugin-sdk\plugin_sa\plugin_sa.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
+      - name: Compile ASI
+        shell: cmd
+        run: |
+          set SDK=%GITHUB_WORKSPACE%\..\plugin-sdk
+          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /DGTASA /DPLUGIN_SGV_10US /D_CRT_SECURE_NO_WARNINGS ^
+            /I"%SDK%\plugin_sa" /I"%SDK%\plugin_sa\game_sa" /I"%SDK%\shared" /I"%SDK%\shared\game" ^
+            main.cpp /Fe:AttachSync.asi /link /LIBPATH:"%SDK%\output\lib" plugin.lib
+      - uses: actions/upload-artifact@v4
+        with: { name: AttachSync, path: AttachSync.asi }
