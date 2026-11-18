@@ -1,24 +1,57 @@
 name: Build ASI
 on: [push, pull_request, workflow_dispatch]
+
 jobs:
   build:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+
       - uses: ilammy/msvc-dev-cmd@v1
         with: { arch: x86 }
+
       - name: Fetch Plugin-SDK
-        run: git clone --recursive https://github.com/DK22Pac/plugin-sdk.git ..\plugin-sdk
+        shell: pwsh
+        run: |
+          git clone --depth 1 --recursive https://github.com/DK22Pac/plugin-sdk.git plugin-sdk
+          echo "PLUGIN_SDK_DIR=$env:GITHUB_WORKSPACE\plugin-sdk" >> $env:GITHUB_ENV
+          Write-Host "--- repo top level ---"
+          Get-ChildItem plugin-sdk | Select-Object -ExpandProperty Name
+          Write-Host "--- project/solution files ---"
+          Get-ChildItem plugin-sdk -Recurse -Include *.vcxproj,*.sln,premake5.lua,CMakeLists.txt |
+            Select-Object -ExpandProperty FullName
+
       - name: Build Plugin-SDK (SA, Win32)
+        shell: pwsh
         run: |
-          echo "PLUGIN_SDK_DIR=$env:GITHUB_WORKSPACE\..\plugin-sdk" >> $env:GITHUB_ENV
-          msbuild ..\plugin-sdk\plugin_sa\plugin_sa.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
+          $proj = Get-ChildItem plugin-sdk -Recurse -Filter *.vcxproj |
+                  Where-Object { $_.Name -match 'plugin_sa|plugin-sa' } |
+                  Select-Object -First 1
+          if (-not $proj) {
+            Write-Error "No SA vcxproj found. See the listing in the previous step (the repo may use premake/CMake instead)."
+            exit 1
+          }
+          Write-Host "Building $($proj.FullName)"
+          msbuild $proj.FullName /m /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--- built libs ---"
+          Get-ChildItem plugin-sdk -Recurse -Filter *.lib | Select-Object -ExpandProperty FullName
+
       - name: Compile ASI
-        shell: cmd
+        shell: pwsh
         run: |
-          set SDK=%GITHUB_WORKSPACE%\..\plugin-sdk
-          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /DGTASA /DPLUGIN_SGV_10US /D_CRT_SECURE_NO_WARNINGS ^
-            /I"%SDK%\plugin_sa" /I"%SDK%\plugin_sa\game_sa" /I"%SDK%\shared" /I"%SDK%\shared\game" ^
-            main.cpp /Fe:AttachSync.asi /link /LIBPATH:"%SDK%\output\lib" plugin.lib
+          $sdk = "$env:GITHUB_WORKSPACE\plugin-sdk"
+          $lib = Get-ChildItem $sdk -Recurse -Filter *.lib |
+                 Where-Object { $_.Name -match '^plugin' -and $_.Name -notmatch '_d\.lib$' } |
+                 Select-Object -First 1
+          if (-not $lib) { Write-Error "plugin lib not found"; exit 1 }
+          Write-Host "Linking $($lib.FullName)"
+          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /DGTASA /DPLUGIN_SGV_10US /D_CRT_SECURE_NO_WARNINGS `
+            /I"$sdk\plugin_sa" /I"$sdk\plugin_sa\game_sa" /I"$sdk\shared" /I"$sdk\shared\game" `
+            main.cpp /Fe:AttachSync.asi /link "$($lib.FullName)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@v4
-        with: { name: AttachSync, path: AttachSync.asi }
+        with:
+          name: AttachSync
+          path: AttachSync.asi
