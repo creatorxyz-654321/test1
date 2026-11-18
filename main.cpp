@@ -6,6 +6,8 @@
 #include "CVehicle.h"
 #include "CPed.h"
 #include "CPlayerPed.h"
+#include "CPedIntelligence.h"
+#include "CTaskSimpleHoldEntity.h"
 #include "CPools.h"
 #include "CCoronas.h"
 #include "CRegisteredCorona.h"
@@ -21,35 +23,36 @@ using namespace plugin;
 class AttachSync {
     static constexpr int   kMaxDepth       = 8;
     static constexpr int   kMaxCoronas     = 64;
-    static constexpr bool  kFixOccupants   = true;
-    static constexpr float kHeldRootRadius = 4.0f;    // held root must be this close to the player's previous position
+    static constexpr float kHeldRootRadius = 4.0f;
     static constexpr float kMinStep        = 0.01f;
-    static constexpr float kMaxStep        = 500.0f;  // ignore teleports
+    static constexpr float kMaxStep        = 500.0f;
+    static constexpr float kPedMaxDist     = 6.0f;    // a held ped farther than this from the player is "lost"
     static constexpr float kCoronaTolAbs   = 0.05f;
     static constexpr float kCoronaTolRel   = 0.15f;
 
+    // runtime config (AttachSync.ini next to the .asi, reloaded every ~300 frames)
+    static inline int  cfgHeldRoot = 1, cfgHeldPed = 2, cfgOccupants = 1, cfgCoronas = 1;
+    static inline char iniPath[MAX_PATH] = {};
+
     struct Stats {
-        unsigned triggers = 0;
-        unsigned resynced = 0, moved = 0; float maxMoved = 0.0f;
-        unsigned heldRoots = 0, heldChildren = 0, heldPeds = 0; float maxShift = 0.0f;
-        unsigned occupantsMoved = 0;
-        unsigned objsAttached = 0, vehsAttached = 0, pedsAttached = 0;
+        unsigned triggers = 0, chainResynced = 0, chainMoved = 0; float chainMax = 0.0f;
+        unsigned roots = 0, rootsShifted = 0, rootStuck = 0;
+        unsigned pedsHandled = 0, pedReverted = 0, viaTask = 0, viaProx = 0;
+        double rootPre = 0, rootPost = 0, pedPre = 0, pedPost = 0, stepSum = 0;
+        unsigned nRoot = 0, nPedPre = 0, nPedPost = 0, nStep = 0;
+        unsigned occupantsMoved = 0, noRwSkipped = 0;
         unsigned coronaRaw = 0, coronaBound = 0, coronaShifted = 0;
-        unsigned evScripts = 0, evDraw = 0;
     };
     static inline Stats stats;
 
     static inline FILE* logFile = nullptr;
-    static inline unsigned lastBeat = 0;
-    static inline unsigned resyncFrame = 0xFFFFFFFF;
-    static inline std::unordered_set<CPhysical*> done;
-    static inline bool seenObj = false, seenVeh = false, seenPed = false;
-    static inline int coronaLogged = 0;
+    static inline unsigned lastBeat = 0, resyncFrame = 0xFFFFFFFF;
+    static inline bool dumpCoronas = true;
+    static inline std::unordered_set<CPhysical*> done, heldRoots;
+    static inline std::unordered_map<CPhysical*, CVector> lastShifted;
 
-    static inline CVector scriptPos, prevScriptPos;
-    static inline bool haveScript = false, havePrevScript = false;
-    static inline CVector curRenderPos, prevRenderPos;
-    static inline bool haveCurRender = false, havePrevRender = false;
+    static inline CVector scriptPos, prevScriptPos, curRenderPos, prevRenderPos;
+    static inline bool haveScript = false, havePrevScript = false, haveCurRender = false, havePrevRender = false;
     static inline std::unordered_map<unsigned, CVector> coronaPrev;
 
     struct Basis { CVector r, u, a, p; };
@@ -65,14 +68,32 @@ class AttachSync {
     static float Mag(const CVector& v) { return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z); }
     static float Dot(const CVector& a, const CVector& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-    // ---------- vehicle occupant follow (unchanged, works) ----------
+    static void LoadCfg() {
+        if (!iniPath[0]) return;
+        cfgHeldRoot  = GetPrivateProfileIntA("Fix", "HeldRoot", 1, iniPath);
+        cfgHeldPed   = GetPrivateProfileIntA("Fix", "HeldPed", 2, iniPath);
+        cfgOccupants = GetPrivateProfileIntA("Fix", "Occupants", 1, iniPath);
+        cfgCoronas   = GetPrivateProfileIntA("Fix", "Coronas", 1, iniPath);
+    }
+
+    static bool StepValid(CVector& d) {
+        if (!haveCurRender || !havePrevRender) return false;
+        d = curRenderPos - prevRenderPos;
+        float m = Mag(d);
+        return m >= kMinStep && m <= kMaxStep;
+    }
+
     static bool Capture(CPhysical* e, Basis& b) {
         if (!e || !e->m_matrix) return false;
-        b.r = e->m_matrix->right;
-        b.u = e->m_matrix->up;
-        b.a = e->m_matrix->at;
-        b.p = e->m_matrix->pos;
+        b.r = e->m_matrix->right; b.u = e->m_matrix->up;
+        b.a = e->m_matrix->at;    b.p = e->m_matrix->pos;
         return true;
+    }
+
+    static void Restore(CPhysical* e, const Basis& b) {
+        if (!e || !e->m_matrix) return;
+        e->m_matrix->right = b.r; e->m_matrix->up = b.u;
+        e->m_matrix->at = b.a;    e->m_matrix->pos = b.p;
     }
 
     static CVector Rebase(const CVector& v, const Basis& o, const Basis& n) {
@@ -82,6 +103,7 @@ class AttachSync {
                        n.r.z * x + n.u.z * y + n.a.z * z);
     }
 
+    // ---------- vehicle occupants (confirmed working) ----------
     static void MoveOccupant(CPed* p, const Basis& o, const Basis& n) {
         if (!p || !p->m_matrix || !p->m_pRwObject) return;
         CVector rel = p->m_matrix->pos - o.p;
@@ -89,13 +111,8 @@ class AttachSync {
         CVector u = Rebase(p->m_matrix->up, o, n);
         CVector a = Rebase(p->m_matrix->at, o, n);
         CVector np = n.p + Rebase(rel, o, n);
-        p->m_matrix->right = r;
-        p->m_matrix->up = u;
-        p->m_matrix->at = a;
-        p->m_matrix->pos = np;
-        p->UpdateRwMatrix();
-        p->UpdateRwFrame();
-        p->UpdateRpHAnim();
+        p->m_matrix->right = r; p->m_matrix->up = u; p->m_matrix->at = a; p->m_matrix->pos = np;
+        p->UpdateRwMatrix(); p->UpdateRwFrame(); p->UpdateRpHAnim();
         stats.occupantsMoved++;
     }
 
@@ -104,13 +121,10 @@ class AttachSync {
         for (int i = 0; i < 8; ++i) MoveOccupant(v->m_apPassengers[i], o, n);
     }
 
-    // ---------- held-root handling ----------
     template <class T>
     static void Translate(T* e, const CVector& d) {
         if (e->m_matrix) {
-            e->m_matrix->pos.x += d.x;
-            e->m_matrix->pos.y += d.y;
-            e->m_matrix->pos.z += d.z;
+            e->m_matrix->pos.x += d.x; e->m_matrix->pos.y += d.y; e->m_matrix->pos.z += d.z;
             return;
         }
         CVector np = e->GetPosition();
@@ -118,15 +132,79 @@ class AttachSync {
         if constexpr (requires { e->SetPosn(np); }) e->SetPosn(np);
     }
 
-    // An unattached object that sits next to the player's PREVIOUS position, not the current one,
-    // is a hold-task root (070A) that has not been moved with the player this frame.
-    static bool IsLaggingHeldRoot(CPhysical* t) {
-        if (!havePrevRender || !haveCurRender) return false;
-        if (t->m_pAttachedTo || t->m_nType != ENTITY_TYPE_OBJECT) return false;
-        CVector pos = t->GetPosition();
-        float dPrev = Mag(pos - prevRenderPos);
-        float dNow  = Mag(pos - curRenderPos);
-        return dPrev < kHeldRootRadius && dPrev <= dNow;
+    static CPhysical* TopOf(CPhysical* e) {
+        int depth = 0;
+        while (e && e->m_pAttachedTo && depth++ < kMaxDepth) e = e->m_pAttachedTo;
+        return e;
+    }
+
+    // ---------- held roots (070A hold task) ----------
+    static CPhysical* FindHeldRootViaTask() {
+        CPlayerPed* p = FindPlayerPed(-1);
+        if (!p || !p->m_pIntelligence) return nullptr;
+        CTaskSimpleHoldEntity* t = p->m_pIntelligence->GetTaskHold(false);
+        if (!t) t = p->m_pIntelligence->GetTaskHold(true);
+        if (!t || !t->m_pEntityToHold) return nullptr;
+        CEntity* e = t->m_pEntityToHold;
+        if (e->m_nType != ENTITY_TYPE_OBJECT) return nullptr;
+        return static_cast<CPhysical*>(e);
+    }
+
+    static void CollectHeldRoots() {
+        heldRoots.clear();
+        if (CPhysical* h = FindHeldRootViaTask()) {
+            if (!h->m_pAttachedTo) { heldRoots.insert(h); stats.viaTask++; }
+        }
+        if (heldRoots.empty() && haveCurRender) {
+            // fallback: unattached object that carries attached children and sits next to the player
+            auto consider = [&](CPhysical* e) {
+                if (!e || !e->m_pAttachedTo) return;
+                CPhysical* top = TopOf(e);
+                if (!top || top->m_pAttachedTo || top->m_nType != ENTITY_TYPE_OBJECT) return;
+                float dn = Mag(top->GetPosition() - curRenderPos);
+                float dp = havePrevRender ? Mag(top->GetPosition() - prevRenderPos) : dn;
+                if (dn < kHeldRootRadius || dp < kHeldRootRadius) { if (heldRoots.insert(top).second) stats.viaProx++; }
+            };
+            if (auto* pool = CPools::ms_pObjectPool)
+                for (int i = 0; i < pool->m_nSize; ++i) consider(pool->GetAt(i));
+            if (auto* pool = CPools::ms_pPedPool)
+                for (int i = 0; i < pool->m_nSize; ++i) consider(pool->GetAt(i));
+        }
+        stats.roots += (unsigned)heldRoots.size();
+        for (auto it = lastShifted.begin(); it != lastShifted.end(); )
+            it = heldRoots.count(it->first) ? std::next(it) : lastShifted.erase(it);
+    }
+
+    static void MeasurePeds(double& sum, unsigned& cnt) {
+        auto* pool = CPools::ms_pPedPool;
+        if (!pool || !haveCurRender) return;
+        for (int i = 0; i < pool->m_nSize; ++i) {
+            CPed* p = pool->GetAt(i);
+            if (!p || !p->m_pAttachedTo) continue;
+            if (!heldRoots.count(TopOf(p))) continue;
+            sum += Mag(p->GetPosition() - curRenderPos);
+            cnt++;
+        }
+    }
+
+    // The ped stays attached (m_pAttachedTo is never touched); only its matrices are corrected.
+    static void HandleHeldPed(CPhysical* c) {
+        if (cfgHeldPed == 0) return;
+        Basis before{};
+        const bool have = Capture(c, before);
+        if (cfgHeldPed == 1) {
+            CVector d;
+            if (!StepValid(d)) return;
+            Translate(c, d);
+        } else {
+            c->PositionAttachedEntity();
+        }
+        if (have && haveCurRender && Mag(c->GetPosition() - curRenderPos) > kPedMaxDist) {
+            Restore(c, before);          // would have been lost: undo this frame's correction
+            stats.pedReverted++;
+        }
+        if (c->m_pRwObject) { c->UpdateRwMatrix(); c->UpdateRwFrame(); c->UpdateRpHAnim(); }
+        stats.pedsHandled++;
     }
 
     static void ResyncChain(CPhysical* e) {
@@ -138,54 +216,29 @@ class AttachSync {
             if (!parent) break;
             cur = parent;
         }
-        CPhysical* top = chain[n - 1];
+        const bool held = heldRoots.count(chain[n - 1]) != 0;
 
-        // --- chain hanging off a lagging hold-task root: shift it rigidly ---
-        if (!top->m_pAttachedTo && IsLaggingHeldRoot(top)) {
-            CVector d = curRenderPos - prevRenderPos;
-            float dm = Mag(d);
-            if (dm < kMinStep || dm > kMaxStep) return;
-            if (done.insert(top).second) {
-                Translate(top, d);
-                if (top->m_pRwObject) { top->UpdateRwMatrix(); top->UpdateRwFrame(); }
-                stats.heldRoots++;
-                if (dm > stats.maxShift) stats.maxShift = dm;
-            }
-            for (int i = n - 2; i >= 0; --i) {
-                CPhysical* c = chain[i];
-                if (!done.insert(c).second) continue;
-                Translate(c, d);
-                if (c->m_pRwObject) {
-                    c->UpdateRwMatrix();
-                    c->UpdateRwFrame();
-                    if (c->m_nType == ENTITY_TYPE_PED) c->UpdateRpHAnim();
-                }
-                stats.heldChildren++;
-                if (c->m_nType == ENTITY_TYPE_PED) stats.heldPeds++;
-            }
-            return;
-        }
-
-        // --- normal chain (e.g. grabbed vehicle on the player): re-derive from parent, top-down ---
         for (int i = n - 1; i >= 0; --i) {
             CPhysical* c = chain[i];
-            if (!c->m_pAttachedTo || !c->m_pRwObject) continue;
-            if (c->m_nType == ENTITY_TYPE_PED) continue;   // peds are only touched via held roots
+            if (!c->m_pAttachedTo) continue;                    // roots are handled separately
+            const bool isPed = (c->m_nType == ENTITY_TYPE_PED);
+            if (isPed && !held) continue;                       // peds only inside held chains
+            if (!c->m_pRwObject && !held) { stats.noRwSkipped++; continue; }
             if (!done.insert(c).second) continue;
+
+            if (isPed) { HandleHeldPed(c); continue; }
 
             Basis oldB{};
             bool haveOld = false;
-            if (kFixOccupants && c->m_nType == ENTITY_TYPE_VEHICLE)
-                haveOld = Capture(c, oldB);
+            if (cfgOccupants && c->m_nType == ENTITY_TYPE_VEHICLE) haveOld = Capture(c, oldB);
 
             CVector before = c->GetPosition();
             c->PositionAttachedEntity();
-            c->UpdateRwMatrix();
-            c->UpdateRwFrame();
+            if (c->m_pRwObject) { c->UpdateRwMatrix(); c->UpdateRwFrame(); }
             float len = Mag(c->GetPosition() - before);
-            stats.resynced++;
-            if (len > 0.001f) stats.moved++;
-            if (len > stats.maxMoved) stats.maxMoved = len;
+            stats.chainResynced++;
+            if (len > 0.001f) stats.chainMoved++;
+            if (len > stats.chainMax) stats.chainMax = len;
 
             if (haveOld && len > 0.0001f) {
                 Basis newB{};
@@ -196,49 +249,43 @@ class AttachSync {
 
     static void ResyncAll() {
         done.clear();
-        if (auto* pool = CPools::ms_pObjectPool) {
-            for (int i = 0; i < pool->m_nSize; ++i) {
-                CObject* o = pool->GetAt(i);
-                if (!o || !o->m_pAttachedTo) continue;
-                stats.objsAttached++;
-                if (!seenObj) {
-                    seenObj = true;
-                    Log("first attached object: parent type %d, has RW object %d\n",
-                        (int)o->m_pAttachedTo->m_nType, o->m_pRwObject ? 1 : 0);
+        CollectHeldRoots();
+
+        for (CPhysical* r : heldRoots) { stats.rootPre += Mag(r->GetPosition() - curRenderPos); stats.nRoot++; }
+        MeasurePeds(stats.pedPre, stats.nPedPre);
+
+        CVector d;
+        const bool stepOk = StepValid(d);
+        if (stepOk) { stats.stepSum += Mag(d); stats.nStep++; }
+        if (cfgHeldRoot && stepOk) {
+            for (CPhysical* r : heldRoots) {
+                if (!done.insert(r).second) continue;
+                auto it = lastShifted.find(r);
+                if (it != lastShifted.end() && Mag(r->GetPosition() - it->second) < 0.0005f) {
+                    // Nothing repositioned the object since our last shift: shifting again would drift it away.
+                    stats.rootStuck++;
+                    continue;
                 }
-                ResyncChain(o);
+                Translate(r, d);
+                if (r->m_pRwObject) { r->UpdateRwMatrix(); r->UpdateRwFrame(); }
+                lastShifted[r] = r->GetPosition();
+                stats.rootsShifted++;
             }
         }
-        if (auto* pool = CPools::ms_pVehiclePool) {
-            for (int i = 0; i < pool->m_nSize; ++i) {
-                CVehicle* v = pool->GetAt(i);
-                if (!v || !v->m_pAttachedTo) continue;
-                stats.vehsAttached++;
-                if (!seenVeh) {
-                    seenVeh = true;
-                    Log("first attached vehicle: parent type %d\n", (int)v->m_pAttachedTo->m_nType);
-                }
-                ResyncChain(v);
-            }
-        }
-        if (auto* pool = CPools::ms_pPedPool) {
-            for (int i = 0; i < pool->m_nSize; ++i) {
-                CPed* p = pool->GetAt(i);
-                if (!p || !p->m_pAttachedTo) continue;
-                stats.pedsAttached++;
-                if (!seenPed) {
-                    seenPed = true;
-                    Log("first attached ped: parent type %d, has RW object %d\n",
-                        (int)p->m_pAttachedTo->m_nType, p->m_pRwObject ? 1 : 0);
-                }
-                ResyncChain(p);
-            }
-        }
+
+        if (auto* pool = CPools::ms_pObjectPool)
+            for (int i = 0; i < pool->m_nSize; ++i) { CObject* o = pool->GetAt(i); if (o && o->m_pAttachedTo) ResyncChain(o); }
+        if (auto* pool = CPools::ms_pVehiclePool)
+            for (int i = 0; i < pool->m_nSize; ++i) { CVehicle* v = pool->GetAt(i); if (v && v->m_pAttachedTo) ResyncChain(v); }
+        if (auto* pool = CPools::ms_pPedPool)
+            for (int i = 0; i < pool->m_nSize; ++i) { CPed* p = pool->GetAt(i); if (p && p->m_pAttachedTo) ResyncChain(p); }
+
+        for (CPhysical* r : heldRoots) stats.rootPost += Mag(r->GetPosition() - curRenderPos);
+        MeasurePeds(stats.pedPost, stats.nPedPost);
     }
 
-    // ---------- coronas: motion-based detection ----------
+    // ---------- coronas ----------
     static void OnScripts() {
-        stats.evScripts++;
         CPlayerPed* p = FindPlayerPed(-1);
         if (!p) { haveScript = false; return; }
         if (haveScript) { prevScriptPos = scriptPos; havePrevScript = true; }
@@ -246,44 +293,46 @@ class AttachSync {
         haveScript = true;
     }
 
-    // A script corona is derived from the player's position AT SCRIPT TIME, so between frames it
-    // moves exactly like the script-time player position does. World-fixed coronas do not.
-    // Such coronas are drawn one player-step late; shift them by (render pos - script pos).
     static void ApplyCoronaShift() {
-        if (!CCoronas::aCoronas) return;
-        const bool canTest = haveScript && havePrevScript && haveCurRender;
-        CVector dS(0.0f, 0.0f, 0.0f), shift(0.0f, 0.0f, 0.0f);
-        float dSm = 0.0f, shiftM = 0.0f;
+        CRegisteredCorona* arr = CCoronas::aCoronas;
+        if (dumpCoronas) Log("corona dump: aCoronas=%p NumCoronas=%u\n", (void*)arr, (unsigned)CCoronas::NumCoronas);
+        if (!arr) { dumpCoronas = false; return; }
+
+        const bool canTest = cfgCoronas && haveScript && havePrevScript && haveCurRender;
+        CVector dS(0, 0, 0), shift(0, 0, 0);
+        float dSm = 0, shiftM = 0;
         if (canTest) {
-            dS = scriptPos - prevScriptPos;
-            dSm = Mag(dS);
-            shift = curRenderPos - scriptPos;
-            shiftM = Mag(shift);
+            dS = scriptPos - prevScriptPos;   dSm = Mag(dS);
+            shift = curRenderPos - scriptPos; shiftM = Mag(shift);
         }
         std::unordered_map<unsigned, CVector> now;
+        int dumped = 0;
         for (int i = 0; i < kMaxCoronas; ++i) {
-            CRegisteredCorona& c = CCoronas::aCoronas[i];
+            CRegisteredCorona& c = arr[i];
+            const bool active = c.m_dwId != 0 || c.m_bRegisteredThisFrame;
+            if (dumpCoronas && active && dumped < 5) {
+                dumped++;
+                Log("  corona[%d] id %u pos %.2f %.2f %.2f regThisFrame %d attached %d\n",
+                    i, c.m_dwId, c.m_vPosn.x, c.m_vPosn.y, c.m_vPosn.z, (int)c.m_bRegisteredThisFrame, (int)c.m_bAttached);
+            }
             if (!c.m_dwId) continue;
             stats.coronaRaw++;
-            now[c.m_dwId] = c.m_vPosn;   // pre-shift position, for next frame's comparison
+            now[c.m_dwId] = c.m_vPosn;
             if (c.m_bAttached || !canTest) continue;
             auto it = coronaPrev.find(c.m_dwId);
             if (it == coronaPrev.end()) continue;
             if (dSm < kMinStep || dSm > kMaxStep || shiftM > kMaxStep) continue;
             CVector dc = c.m_vPosn - it->second;
-            float err = Mag(dc - dS);
-            if (err > kCoronaTolAbs + kCoronaTolRel * dSm) continue;
+            if (Mag(dc - dS) > kCoronaTolAbs + kCoronaTolRel * dSm) continue;
             stats.coronaBound++;
-            if (coronaLogged < 6) {
-                coronaLogged++;
-                Log("player-bound corona: id %u, motion error %.4f, shift %.3f\n", c.m_dwId, err, shiftM);
-            }
             c.m_vPosn.x += shift.x; c.m_vPosn.y += shift.y; c.m_vPosn.z += shift.z;
             stats.coronaShifted++;
         }
         coronaPrev.swap(now);
+        dumpCoronas = false;
     }
 
+    // ---------- frame driver ----------
     static void OnFirstRender() {
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (resyncFrame == f) return;
@@ -301,16 +350,22 @@ class AttachSync {
     }
 
     static void OnDraw() {
-        stats.evDraw++;
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (f - lastBeat < 300) return;
         lastBeat = f;
-        Log("frame %u | passes %u | attached objs %u vehs %u peds %u | chain resynced %u moved %u max %.4f | HELD roots %u children %u peds %u maxShift %.3f | occupants %u | coronas raw %u bound %u shifted %u\n",
-            f, stats.triggers, stats.objsAttached, stats.vehsAttached, stats.pedsAttached,
-            stats.resynced, stats.moved, stats.maxMoved,
-            stats.heldRoots, stats.heldChildren, stats.heldPeds, stats.maxShift,
+        LoadCfg();
+        auto avg = [](double s, unsigned n) { return n ? s / n : 0.0; };
+        Log("frame %u | cfg root %d ped %d occ %d cor %d | held roots %u (task %u, prox %u) shifted %u stuck %u | pedsHandled %u reverted %u | avg step %.3f | root dist pre %.3f post %.3f | ped dist pre %.3f post %.3f (n=%u) | chain %u moved %u max %.3f noRW %u | occupants %u | coronas raw %u bound %u shifted %u\n",
+            f, cfgHeldRoot, cfgHeldPed, cfgOccupants, cfgCoronas,
+            stats.roots, stats.viaTask, stats.viaProx, stats.rootsShifted, stats.rootStuck,
+            stats.pedsHandled, stats.pedReverted,
+            avg(stats.stepSum, stats.nStep),
+            avg(stats.rootPre, stats.nRoot), avg(stats.rootPost, stats.nRoot),
+            avg(stats.pedPre, stats.nPedPre), avg(stats.pedPost, stats.nPedPost), stats.nPedPost,
+            stats.chainResynced, stats.chainMoved, stats.chainMax, stats.noRwSkipped,
             stats.occupantsMoved, stats.coronaRaw, stats.coronaBound, stats.coronaShifted);
         stats = Stats();
+        dumpCoronas = true;
     }
 
 public:
@@ -321,13 +376,15 @@ public:
                            (LPCSTR)&AttachSync::OnScripts, &self);
         if (GetModuleFileNameA(self, path, MAX_PATH)) {
             char* slash = strrchr(path, '\\');
-            if (slash) { slash[1] = 0; strcat_s(path, "AttachSync.log"); }
-            else strcpy_s(path, "AttachSync.log");
-        } else {
-            strcpy_s(path, "AttachSync.log");
-        }
+            if (slash) {
+                slash[1] = 0;
+                strcpy_s(iniPath, path);  strcat_s(iniPath, "AttachSync.ini");
+                strcat_s(path, "AttachSync.log");
+            } else strcpy_s(path, "AttachSync.log");
+        } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
-        Log("AttachSync v6 loaded (held-root rigid shift, motion-based corona compensation)\n");
+        LoadCfg();
+        Log("AttachSync v8 loaded (hold-task roots with drift guard, ped vanish guard, ini toggles, corona dump)\n");
 
         Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
@@ -335,7 +392,7 @@ public:
         Events::pedRenderEvent      += [](CPed*)     { OnFirstRender(); };
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
-            done.clear(); coronaPrev.clear();
+            done.clear(); heldRoots.clear(); lastShifted.clear(); coronaPrev.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
