@@ -11,7 +11,6 @@
 #include "CRegisteredCorona.h"
 #include <unordered_set>
 #include <unordered_map>
-#include <vector>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -20,20 +19,23 @@
 using namespace plugin;
 
 class AttachSync {
-    static constexpr int   kMaxDepth        = 8;
-    static constexpr int   kMaxCoronas      = 64;
-    static constexpr bool  kFixAttachedPeds = true;   // only peds whose parent is an object (grabbed ped)
-    static constexpr bool  kFixOccupants    = true;
-    static constexpr float kBoundTol        = 0.02f;
+    static constexpr int   kMaxDepth       = 8;
+    static constexpr int   kMaxCoronas     = 64;
+    static constexpr bool  kFixOccupants   = true;
+    static constexpr float kHeldRootRadius = 4.0f;    // held root must be this close to the player's previous position
+    static constexpr float kMinStep        = 0.01f;
+    static constexpr float kMaxStep        = 500.0f;  // ignore teleports
+    static constexpr float kCoronaTolAbs   = 0.05f;
+    static constexpr float kCoronaTolRel   = 0.15f;
 
     struct Stats {
-        unsigned triggers = 0, resynced = 0, moved = 0;
-        float maxMoved = 0.0f;
-        unsigned pedResynced = 0, pedMoved = 0; float pedMax = 0.0f;
-        unsigned occupantsMoved = 0, pedsAttached = 0, objsAttached = 0, vehsAttached = 0;
-        unsigned skipNoRw = 0;
-        unsigned coronaRaw = 0, coronaCands = 0, coronaShifted = 0;
-        unsigned evGame = 0, evScripts = 0, evDraw = 0;
+        unsigned triggers = 0;
+        unsigned resynced = 0, moved = 0; float maxMoved = 0.0f;
+        unsigned heldRoots = 0, heldChildren = 0, heldPeds = 0; float maxShift = 0.0f;
+        unsigned occupantsMoved = 0;
+        unsigned objsAttached = 0, vehsAttached = 0, pedsAttached = 0;
+        unsigned coronaRaw = 0, coronaBound = 0, coronaShifted = 0;
+        unsigned evScripts = 0, evDraw = 0;
     };
     static inline Stats stats;
 
@@ -44,11 +46,11 @@ class AttachSync {
     static inline bool seenObj = false, seenVeh = false, seenPed = false;
     static inline int coronaLogged = 0;
 
-    struct Cand { int idx; unsigned id; };
-    static inline std::vector<Cand> cands;
-    static inline std::unordered_map<unsigned, float> prevLen;
-    static inline CVector scriptPlayerPos;
-    static inline bool scriptHave = false;
+    static inline CVector scriptPos, prevScriptPos;
+    static inline bool haveScript = false, havePrevScript = false;
+    static inline CVector curRenderPos, prevRenderPos;
+    static inline bool haveCurRender = false, havePrevRender = false;
+    static inline std::unordered_map<unsigned, CVector> coronaPrev;
 
     struct Basis { CVector r, u, a, p; };
 
@@ -60,8 +62,10 @@ class AttachSync {
         fflush(logFile);
     }
 
+    static float Mag(const CVector& v) { return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z); }
     static float Dot(const CVector& a, const CVector& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
+    // ---------- vehicle occupant follow (unchanged, works) ----------
     static bool Capture(CPhysical* e, Basis& b) {
         if (!e || !e->m_matrix) return false;
         b.r = e->m_matrix->right;
@@ -100,6 +104,31 @@ class AttachSync {
         for (int i = 0; i < 8; ++i) MoveOccupant(v->m_apPassengers[i], o, n);
     }
 
+    // ---------- held-root handling ----------
+    template <class T>
+    static void Translate(T* e, const CVector& d) {
+        if (e->m_matrix) {
+            e->m_matrix->pos.x += d.x;
+            e->m_matrix->pos.y += d.y;
+            e->m_matrix->pos.z += d.z;
+            return;
+        }
+        CVector np = e->GetPosition();
+        np.x += d.x; np.y += d.y; np.z += d.z;
+        if constexpr (requires { e->SetPosn(np); }) e->SetPosn(np);
+    }
+
+    // An unattached object that sits next to the player's PREVIOUS position, not the current one,
+    // is a hold-task root (070A) that has not been moved with the player this frame.
+    static bool IsLaggingHeldRoot(CPhysical* t) {
+        if (!havePrevRender || !haveCurRender) return false;
+        if (t->m_pAttachedTo || t->m_nType != ENTITY_TYPE_OBJECT) return false;
+        CVector pos = t->GetPosition();
+        float dPrev = Mag(pos - prevRenderPos);
+        float dNow  = Mag(pos - curRenderPos);
+        return dPrev < kHeldRootRadius && dPrev <= dNow;
+    }
+
     static void ResyncChain(CPhysical* e) {
         CPhysical* chain[kMaxDepth];
         int n = 0;
@@ -109,12 +138,39 @@ class AttachSync {
             if (!parent) break;
             cur = parent;
         }
+        CPhysical* top = chain[n - 1];
+
+        // --- chain hanging off a lagging hold-task root: shift it rigidly ---
+        if (!top->m_pAttachedTo && IsLaggingHeldRoot(top)) {
+            CVector d = curRenderPos - prevRenderPos;
+            float dm = Mag(d);
+            if (dm < kMinStep || dm > kMaxStep) return;
+            if (done.insert(top).second) {
+                Translate(top, d);
+                if (top->m_pRwObject) { top->UpdateRwMatrix(); top->UpdateRwFrame(); }
+                stats.heldRoots++;
+                if (dm > stats.maxShift) stats.maxShift = dm;
+            }
+            for (int i = n - 2; i >= 0; --i) {
+                CPhysical* c = chain[i];
+                if (!done.insert(c).second) continue;
+                Translate(c, d);
+                if (c->m_pRwObject) {
+                    c->UpdateRwMatrix();
+                    c->UpdateRwFrame();
+                    if (c->m_nType == ENTITY_TYPE_PED) c->UpdateRpHAnim();
+                }
+                stats.heldChildren++;
+                if (c->m_nType == ENTITY_TYPE_PED) stats.heldPeds++;
+            }
+            return;
+        }
+
+        // --- normal chain (e.g. grabbed vehicle on the player): re-derive from parent, top-down ---
         for (int i = n - 1; i >= 0; --i) {
             CPhysical* c = chain[i];
-            if (!c->m_pAttachedTo) continue;
-            if (!c->m_pRwObject) { stats.skipNoRw++; continue; }
-            const bool isPed = (c->m_nType == ENTITY_TYPE_PED);
-            if (isPed && (!kFixAttachedPeds || c->m_pAttachedTo->m_nType != ENTITY_TYPE_OBJECT)) continue;
+            if (!c->m_pAttachedTo || !c->m_pRwObject) continue;
+            if (c->m_nType == ENTITY_TYPE_PED) continue;   // peds are only touched via held roots
             if (!done.insert(c).second) continue;
 
             Basis oldB{};
@@ -126,18 +182,10 @@ class AttachSync {
             c->PositionAttachedEntity();
             c->UpdateRwMatrix();
             c->UpdateRwFrame();
-            if (isPed) c->UpdateRpHAnim();   // rebuild skeleton from the corrected frame
-            float len = (c->GetPosition() - before).Magnitude();
-
-            if (isPed) {
-                stats.pedResynced++;
-                if (len > 0.001f) stats.pedMoved++;
-                if (len > stats.pedMax) stats.pedMax = len;
-            } else {
-                stats.resynced++;
-                if (len > 0.001f) stats.moved++;
-                if (len > stats.maxMoved) stats.maxMoved = len;
-            }
+            float len = Mag(c->GetPosition() - before);
+            stats.resynced++;
+            if (len > 0.001f) stats.moved++;
+            if (len > stats.maxMoved) stats.maxMoved = len;
 
             if (haveOld && len > 0.0001f) {
                 Basis newB{};
@@ -188,64 +236,68 @@ class AttachSync {
         }
     }
 
-    static void EnsureFrameResync() {
+    // ---------- coronas: motion-based detection ----------
+    static void OnScripts() {
+        stats.evScripts++;
+        CPlayerPed* p = FindPlayerPed(-1);
+        if (!p) { haveScript = false; return; }
+        if (haveScript) { prevScriptPos = scriptPos; havePrevScript = true; }
+        scriptPos = p->GetPosition();
+        haveScript = true;
+    }
+
+    // A script corona is derived from the player's position AT SCRIPT TIME, so between frames it
+    // moves exactly like the script-time player position does. World-fixed coronas do not.
+    // Such coronas are drawn one player-step late; shift them by (render pos - script pos).
+    static void ApplyCoronaShift() {
+        if (!CCoronas::aCoronas) return;
+        const bool canTest = haveScript && havePrevScript && haveCurRender;
+        CVector dS(0.0f, 0.0f, 0.0f), shift(0.0f, 0.0f, 0.0f);
+        float dSm = 0.0f, shiftM = 0.0f;
+        if (canTest) {
+            dS = scriptPos - prevScriptPos;
+            dSm = Mag(dS);
+            shift = curRenderPos - scriptPos;
+            shiftM = Mag(shift);
+        }
+        std::unordered_map<unsigned, CVector> now;
+        for (int i = 0; i < kMaxCoronas; ++i) {
+            CRegisteredCorona& c = CCoronas::aCoronas[i];
+            if (!c.m_dwId) continue;
+            stats.coronaRaw++;
+            now[c.m_dwId] = c.m_vPosn;   // pre-shift position, for next frame's comparison
+            if (c.m_bAttached || !canTest) continue;
+            auto it = coronaPrev.find(c.m_dwId);
+            if (it == coronaPrev.end()) continue;
+            if (dSm < kMinStep || dSm > kMaxStep || shiftM > kMaxStep) continue;
+            CVector dc = c.m_vPosn - it->second;
+            float err = Mag(dc - dS);
+            if (err > kCoronaTolAbs + kCoronaTolRel * dSm) continue;
+            stats.coronaBound++;
+            if (coronaLogged < 6) {
+                coronaLogged++;
+                Log("player-bound corona: id %u, motion error %.4f, shift %.3f\n", c.m_dwId, err, shiftM);
+            }
+            c.m_vPosn.x += shift.x; c.m_vPosn.y += shift.y; c.m_vPosn.z += shift.z;
+            stats.coronaShifted++;
+        }
+        coronaPrev.swap(now);
+    }
+
+    static void OnFirstRender() {
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (resyncFrame == f) return;
         resyncFrame = f;
         stats.triggers++;
+
+        CPlayerPed* p = FindPlayerPed(-1);
+        if (p) {
+            if (haveCurRender) { prevRenderPos = curRenderPos; havePrevRender = true; }
+            curRenderPos = p->GetPosition();
+            haveCurRender = true;
+        }
         ResyncAll();
-    }
-
-    static void OnScripts() {
-        stats.evScripts++;
-        cands.clear();
-        CPlayerPed* p = FindPlayerPed(-1);
-        if (!p) { scriptHave = false; return; }
-        scriptPlayerPos = p->GetPosition();
-        scriptHave = true;
-        if (!CCoronas::aCoronas) return;
-
-        std::unordered_map<unsigned, float> cur;
-        for (int i = 0; i < kMaxCoronas; ++i) {
-            CRegisteredCorona& c = CCoronas::aCoronas[i];
-            if (!c.m_dwId || !c.m_bRegisteredThisFrame) continue;
-            float len = (c.m_vPosn - scriptPlayerPos).Magnitude();
-            stats.coronaRaw++;
-            if (coronaLogged < 6) {
-                coronaLogged++;
-                Log("corona sighting: id %u attached %d dist-to-player %.3f\n", c.m_dwId, (int)c.m_bAttached, len);
-            }
-            if (c.m_bAttached) continue;
-            cur[c.m_dwId] = len;
-            auto it = prevLen.find(c.m_dwId);
-            if (it != prevLen.end() && fabsf(len - it->second) < kBoundTol)
-                cands.push_back({ i, c.m_dwId });
-        }
-        prevLen.swap(cur);
-        stats.coronaCands += (unsigned)cands.size();
-    }
-
-    static void ApplyCoronaShift() {
-        if (!scriptHave || cands.empty() || !CCoronas::aCoronas) return;
-        CPlayerPed* p = FindPlayerPed(-1);
-        if (!p) return;
-        CVector now = p->GetPosition();
-        float dx = now.x - scriptPlayerPos.x;
-        float dy = now.y - scriptPlayerPos.y;
-        float dz = now.z - scriptPlayerPos.z;
-        for (const Cand& c : cands) {
-            CRegisteredCorona& r = CCoronas::aCoronas[c.idx];
-            if (r.m_dwId != c.id) continue;
-            r.m_vPosn.x += dx; r.m_vPosn.y += dy; r.m_vPosn.z += dz;
-            stats.coronaShifted++;
-        }
-        cands.clear();
-    }
-
-    static void OnFirstRender() {
-        unsigned before = stats.triggers;
-        EnsureFrameResync();
-        if (stats.triggers != before) ApplyCoronaShift();
+        ApplyCoronaShift();
     }
 
     static void OnDraw() {
@@ -253,13 +305,11 @@ class AttachSync {
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (f - lastBeat < 300) return;
         lastBeat = f;
-        Log("frame %u | scripts %u draw %u | seen attached: objs %u vehs %u peds %u | OBJ/VEH resynced %u moved %u max %.4f | PED resynced %u moved %u max %.4f | skipped(no RW) %u | occupants moved %u | coronas raw %u bound %u shifted %u\n",
-            f, stats.evScripts, stats.evDraw,
-            stats.objsAttached, stats.vehsAttached, stats.pedsAttached,
+        Log("frame %u | passes %u | attached objs %u vehs %u peds %u | chain resynced %u moved %u max %.4f | HELD roots %u children %u peds %u maxShift %.3f | occupants %u | coronas raw %u bound %u shifted %u\n",
+            f, stats.triggers, stats.objsAttached, stats.vehsAttached, stats.pedsAttached,
             stats.resynced, stats.moved, stats.maxMoved,
-            stats.pedResynced, stats.pedMoved, stats.pedMax,
-            stats.skipNoRw, stats.occupantsMoved,
-            stats.coronaRaw, stats.coronaCands, stats.coronaShifted);
+            stats.heldRoots, stats.heldChildren, stats.heldPeds, stats.maxShift,
+            stats.occupantsMoved, stats.coronaRaw, stats.coronaBound, stats.coronaShifted);
         stats = Stats();
     }
 
@@ -277,7 +327,7 @@ public:
             strcpy_s(path, "AttachSync.log");
         }
         logFile = fopen(path, "w");
-        Log("AttachSync v5 loaded (pool resync, occupants, grabbed-ped resync, corona diagnostics)\n");
+        Log("AttachSync v6 loaded (held-root rigid shift, motion-based corona compensation)\n");
 
         Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
@@ -285,7 +335,7 @@ public:
         Events::pedRenderEvent      += [](CPed*)     { OnFirstRender(); };
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
-            done.clear(); cands.clear();
+            done.clear(); coronaPrev.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
