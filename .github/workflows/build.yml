@@ -10,53 +10,24 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with: { arch: x86 }
 
-      - name: Fetch Plugin-SDK
-        shell: pwsh
-        run: |
-          git clone --depth 1 --recursive https://github.com/DK22Pac/plugin-sdk.git plugin-sdk
-          echo "PLUGIN_SDK_DIR=$env:GITHUB_WORKSPACE\plugin-sdk" >> $env:GITHUB_ENV
-          Get-ChildItem plugin-sdk -Recurse -Include premake5.lua,premake5.exe |
-            Select-Object -ExpandProperty FullName
+      - name: Get Plugin SDK
+        run: git clone --depth 1 https://github.com/DK22Pac/plugin-sdk.git C:\plugin-sdk
 
-      - name: Generate projects with premake
+      - name: Generate Plugin SDK projects with premake
         shell: pwsh
         run: |
-          Write-Host "PLUGIN_SDK_DIR=$env:PLUGIN_SDK_DIR"
-          $lua = Get-ChildItem plugin-sdk -Recurse -Filter premake5.lua | Select-Object -First 1
-          $pm  = Get-ChildItem plugin-sdk -Recurse -Filter premake5.exe | Select-Object -First 1
+          $root = "C:\plugin-sdk"
+          $env:PLUGIN_SDK_DIR = $root
+          "PLUGIN_SDK_DIR=$root" >> $env:GITHUB_ENV
+          $pm = Get-ChildItem $root -Recurse -Filter premake5.exe | Select-Object -First 1
+          $lua = Get-ChildItem $root -Recurse -Filter premake5.lua | Select-Object -First 1
+          if (-not $pm -or -not $lua) { throw "premake5.exe / premake5.lua not found" }
           Push-Location $lua.DirectoryName
           & $pm.FullName vs2022
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "vs2022 failed, trying vs2019"
-            & $pm.FullName vs2019
-          }
           Pop-Location
-          Write-Host "--- generated projects ---"
-          Get-ChildItem plugin-sdk -Recurse -Include *.sln,*.vcxproj |
-            Select-Object -ExpandProperty FullName
 
-      - name: Build Plugin-SDK (SA, Win32)
+      - name: Build Plugin SDK static library (GTA SA, x86)
         shell: pwsh
         run: |
-          $proj = Get-ChildItem plugin-sdk -Recurse -Filter *.vcxproj |
-                  Where-Object { $_.Name -match 'plugin_sa|plugin-sa' } | Select-Object -First 1
-          if (-not $proj) { Write-Error "No SA vcxproj generated; paste the premake step output."; exit 1 }
-          Write-Host "Building $($proj.FullName)"
-          msbuild $proj.FullName /m /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem plugin-sdk -Recurse -Filter *.lib | Select-Object -ExpandProperty FullName
-
-      - name: Compile ASI
-        shell: pwsh
-        run: |
-          $sdk = "$env:GITHUB_WORKSPACE\plugin-sdk"
-          $lib = Get-ChildItem $sdk -Recurse -Filter *.lib |
-                 Where-Object { $_.Name -match '^plugin' -and $_.Name -notmatch '_d\.lib$' } | Select-Object -First 1
-          if (-not $lib) { Write-Error "plugin lib not found"; exit 1 }
-          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /DGTASA /DPLUGIN_SGV_10US /D_CRT_SECURE_NO_WARNINGS `
-            /I"$sdk\plugin_sa" /I"$sdk\plugin_sa\game_sa" /I"$sdk\shared" /I"$sdk\shared\game" `
-            main.cpp /Fe:AttachSync.asi /link "$($lib.FullName)"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - uses: actions/upload-artifact@v4
-        with: { name: AttachSync, path: AttachSync.asi }
+          $env:PLUGIN_SDK_DIR = "C:\plugin-sdk"
+          $proj = Get-ChildItem C:\plugin-sdk
