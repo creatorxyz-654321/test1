@@ -54,17 +54,14 @@ jobs:
             Write-Host "=== $file ==="
             Select-String -Path $f.FullName -Pattern $pattern | Select-Object -First $max | ForEach-Object { Write-Host "  $($_.LineNumber): $($_.Line.Trim())" }
           }
-          Scan 'CTaskSimpleHoldEntity.h' '.' 80
-          Scan 'FxSystem_c.h' '.' 120
-          Scan 'FxManager_c.h' 'CreateFxSystem|DestroyFxSystem|Update|Render|m_|static' 40
-          Scan 'CPed.h' 'GetBonePosition|m_pIntelligence|GetPedIntelligence|m_pRwClump|PreRender|UpdateRpHAnim' 30
-          Scan 'CPedIntelligence.h' 'm_TaskMgr|FindTaskByType|GetTaskHold|GetTaskUse' 20
-          Scan 'CTaskManager.h' 'FindActiveTaskByType|FindTaskByType|GetSimplestActiveTask|m_aPrimaryTasks|GetActiveTask' 20
-          Scan 'CTaskSimpleUseTurret.h' '.' 40
-          Scan 'CPhysical.h' 'm_pAttachedTo|m_vecAttachOffset|PositionAttachedEntity|AttachEntityToEntity|ProcessControl|PreRender' 30
-          Scan 'CCoronas.h' 'aCoronas|NumCoronas|RegisterCorona|UpdateCoronaCoors|Update|Render' 20
-          Scan 'CRegisteredCorona.h' 'm_vPosn|m_dwId|m_bRegisteredThisFrame|m_bAttached|m_pAttachedTo' 20
-          Get-ChildItem $sdk -Recurse -Filter Events.h | Select-String -Pattern 'renderSceneEvent|processScriptsEvent|gameProcessEvent|drawingEvent|pedRenderEvent|PreRender' | Select-Object -First 40 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+          Write-Host "=== g_fxMan / FxManager_c globals ==="
+          Get-ChildItem $sdk -Recurse -Include *.h,*.cpp | Select-String -Pattern 'g_fxMan|FxManager_c\s*&|FxManager_c\s*\*' | Select-Object -First 15 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+          Scan 'CPedIntelligence.h' 'GetTaskHold|m_TaskMgr' 10
+          Scan 'CTaskSimpleHoldEntity.h' 'm_pEntityToHold|m_nBoneFrameId|m_vecPosition' 10
+          Scan 'ePedNode.h' '.' 40
+          Scan 'FxManager_c.h' 'Update|Render|CreateFxSystem|m_fxSystemList|m_apMatrices' 20
+          Scan 'List_c.h' '.' 60
+          Scan 'CCoronas.h' 'aCoronas|NumCoronas|RegisterCorona|UpdateCoronaCoors' 12
 
       - name: Compile AttachSync.asi
         shell: pwsh
