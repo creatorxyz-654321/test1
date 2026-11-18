@@ -58,7 +58,13 @@ jobs:
           Scan 'CEntity.h' 'm_pRwObject|UpdateRW|PreRender|Render' 25
           Scan 'CTaskSimpleHoldEntity.h' 'm_pEntityToHold|ProcessPed|PositionEntity|class' 30
           Scan 'FxSystem_c.h' 'AttachToBone|SetMatrix|Update|Render|class' 30
-          Get-ChildItem $sdk -Recurse -Include *.h | Select-String -Pattern 'objectRenderEvent|vehicleRenderEvent|pedRenderEvent|shutdownRwEvent' | Select-Object -First 15 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+          Scan 'CCoronas.h' 'aCoronas|NumCoronas|RegisterCorona|Update|Render' 20
+          Scan 'CRegisteredCorona.h' 'Coord|Posn|Identifier|RegisteredThisFrame|class|struct|m_' 40
+          Scan 'CTheScripts.h' 'Process|Init' 15
+          Scan 'CRunningScript.h' 'Process|m_' 25
+          Scan 'CPools.h' 'ms_pObjectPool|ms_pPedPool|ms_pVehiclePool' 10
+          Scan 'CPool.h' 'm_nSize|GetAt|IsFreeSlotAtIndex' 10
+          Get-ChildItem $sdk -Recurse -Include *.h | Select-String -Pattern 'objectRenderEvent|vehicleRenderEvent|pedRenderEvent|shutdownRwEvent|processScriptsEvent|drawingEvent|gameProcessEvent' | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
 
       - name: Compile AttachSync.asi
         shell: pwsh
