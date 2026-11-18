@@ -30,4 +30,27 @@ jobs:
         shell: pwsh
         run: |
           $env:PLUGIN_SDK_DIR = "C:\plugin-sdk"
-          $proj = Get-ChildItem C:\plugin-sdk
+          $proj = Get-ChildItem C:\plugin-sdk -Recurse -Filter plugin_sa.vcxproj | Select-Object -First 1
+          if (-not $proj) { throw "plugin_sa.vcxproj not found" }
+          msbuild $proj.FullName /p:Configuration=Release /p:Platform=Win32 /m
+          if ($LASTEXITCODE -ne 0) { throw "SDK build failed" }
+
+      - name: Scan SDK headers
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $sdk = "C:\plugin-sdk"
+          function Scan($file, $pattern, $max) {
+            $f = Get-ChildItem $sdk -Recurse -Filter $file -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'plugin_sa|shared' } | Select-Object -First 1
+            if (-not $f) { Write-Host "=== $file : NOT FOUND ==="; return }
+            Write-Host "=== $file ==="
+            Select-String -Path $f.FullName -Pattern $pattern | Select-Object -First $max | ForEach-Object { Write-Host "  $($_.LineNumber): $($_.Line.Trim())" }
+          }
+          Scan 'CPhysical.h' 'm_pAttachedTo|m_vecAttachedOffset|PositionAttachedEntity|AttachEntityToEntity|m_pAttachedEntity|ProcessControl|PreRender' 30
+          Scan 'CEntity.h' 'm_pRwObject|UpdateRW|PreRender|Render|m_nType' 25
+          Scan 'CTaskSimpleHoldEntity.h' 'm_pEntityToHold|ProcessPed|PositionEntity|m_vecPosition|class' 30
+          Scan 'FxSystem_c.h' 'AttachToBone|SetMatrix|Update|Render|m_pParentMatrix|class' 30
+          Scan 'CPed.h' 'GetBonePosition|m_pRwClump|PreRender|m_pIntelligence' 20
+          Get-ChildItem $sdk -Recurse -Include *.h | Select-String -Pattern 'objectRenderEvent|vehicleRenderEvent|pedRenderEvent|shutdownRwEvent|gameProcessEvent|processScriptsEvent' | Select-Object -First 15 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+
+      - name:
