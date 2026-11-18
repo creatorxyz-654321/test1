@@ -54,19 +54,17 @@ jobs:
             Write-Host "=== $file ==="
             Select-String -Path $f.FullName -Pattern $pattern | Select-Object -First $max | ForEach-Object { Write-Host "  $($_.LineNumber): $($_.Line.Trim())" }
           }
-          Scan 'CPhysical.h' 'm_pAttachedTo|PositionAttachedEntity|AttachEntityToEntity|ProcessControl|PreRender' 30
-          Scan 'CEntity.h' 'm_pRwObject|UpdateRwFrame|UpdateRwMatrix|UpdateRpHAnim|PreRender|Render' 30
-          Scan 'CTaskSimpleHoldEntity.h' 'm_pEntityToHold|ProcessPed|PositionEntity|class' 30
-          Scan 'FxSystem_c.h' 'AttachToBone|SetMatrix|Update|Render|class' 30
-          Scan 'CCoronas.h' 'aCoronas|NumCoronas|RegisterCorona|Update|Render' 20
+          Scan 'CTaskSimpleHoldEntity.h' '.' 80
+          Scan 'FxSystem_c.h' '.' 120
+          Scan 'FxManager_c.h' 'CreateFxSystem|DestroyFxSystem|Update|Render|m_|static' 40
+          Scan 'CPed.h' 'GetBonePosition|m_pIntelligence|GetPedIntelligence|m_pRwClump|PreRender|UpdateRpHAnim' 30
+          Scan 'CPedIntelligence.h' 'm_TaskMgr|FindTaskByType|GetTaskHold|GetTaskUse' 20
+          Scan 'CTaskManager.h' 'FindActiveTaskByType|FindTaskByType|GetSimplestActiveTask|m_aPrimaryTasks|GetActiveTask' 20
+          Scan 'CTaskSimpleUseTurret.h' '.' 40
+          Scan 'CPhysical.h' 'm_pAttachedTo|m_vecAttachOffset|PositionAttachedEntity|AttachEntityToEntity|ProcessControl|PreRender' 30
+          Scan 'CCoronas.h' 'aCoronas|NumCoronas|RegisterCorona|UpdateCoronaCoors|Update|Render' 20
           Scan 'CRegisteredCorona.h' 'm_vPosn|m_dwId|m_bRegisteredThisFrame|m_bAttached|m_pAttachedTo' 20
-          Scan 'CTheScripts.h' 'Process|Init' 15
-          Scan 'CRunningScript.h' 'Process|m_' 25
-          Scan 'CPools.h' 'ms_pObjectPool|ms_pPedPool|ms_pVehiclePool' 10
-          Scan 'CPool.h' 'm_nSize|GetAt|IsFreeSlotAtIndex' 10
-          Scan 'CMatrix.h' 'right|up;|at;|pos;|UpdateRW' 15
-          Scan 'CVehicle.h' 'm_pDriver|m_apPassengers|m_nNumPassengers' 10
-          Get-ChildItem $sdk -Recurse -Filter Events.h | Select-String -Pattern 'PreRender|prerender|renderScene|Idle|processScriptsEvent|gameProcessEvent|drawingEvent' | Select-Object -First 40 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+          Get-ChildItem $sdk -Recurse -Filter Events.h | Select-String -Pattern 'renderSceneEvent|processScriptsEvent|gameProcessEvent|drawingEvent|pedRenderEvent|PreRender' | Select-Object -First 40 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
 
       - name: Compile AttachSync.asi
         shell: pwsh
