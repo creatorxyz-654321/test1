@@ -1,7 +1,10 @@
 #include "plugin.h"
+#include "common.h"
 #include "CTimer.h"
+#include "CWorld.h"
 #include "CObject.h"
 #include "CVehicle.h"
+#include "CPlayerPed.h"
 #include <unordered_set>
 #include <cstdio>
 #include <cstdarg>
@@ -44,6 +47,12 @@ class AttachSync {
     };
     static inline Stats stats;
     static inline bool seenObj = false, seenVeh = false;
+
+    // Script-time vs draw-time probe
+    static inline CVector probePos;
+    static inline bool probeHave = false;
+    static inline double probeGap = 0.0, probeExpected = 0.0;
+    static inline unsigned probeN = 0;
 
     static void Log(const char* fmt, ...) {
         if (!logFile) return;
@@ -114,12 +123,30 @@ class AttachSync {
         Heartbeat();
     }
 
+    static void OnScripts() {
+        CPlayerPed* p = FindPlayerPed(-1);
+        if (p) { probePos = p->GetPosition(); probeHave = true; }
+    }
+
+    static void OnDraw() {
+        CPlayerPed* p = FindPlayerPed(-1);
+        if (!p || !probeHave) return;
+        probeGap      += (p->GetPosition() - probePos).Magnitude();
+        probeExpected += p->m_vecMoveSpeed.Magnitude() * CTimer::ms_fTimeStep;
+        if (++probeN >= 300) {
+            Log("PROBE avg gap script->draw %.4f | avg speed*timestep %.4f\n",
+                probeGap / probeN, probeExpected / probeN);
+            probeGap = probeExpected = 0.0;
+            probeN = 0;
+        }
+    }
+
 public:
     AttachSync() {
         char path[MAX_PATH] = {};
         HMODULE self = nullptr;
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)&AttachSync::OnRender, &self);
+                           (LPCSTR)&AttachSync::OnScripts, &self);
         if (GetModuleFileNameA(self, path, MAX_PATH)) {
             char* slash = strrchr(path, '\\');
             if (slash) { slash[1] = 0; strcat_s(path, "AttachSync.log"); }
@@ -130,9 +157,11 @@ public:
         logFile = fopen(path, "w");
         Log("AttachSync loaded. RW update API: %s\n", RwApiName<CPhysical>());
 
-        Events::objectRenderEvent  += [](CObject* o)  { OnRender(o, false); };
-        Events::vehicleRenderEvent += [](CVehicle* v) { OnRender(v, true); };
-        Events::shutdownRwEvent    += [] {
+        Events::objectRenderEvent   += [](CObject* o)  { OnRender(o, false); };
+        Events::vehicleRenderEvent  += [](CVehicle* v) { OnRender(v, true); };
+        Events::processScriptsEvent += [] { OnScripts(); };
+        Events::drawingEvent        += [] { OnDraw(); };
+        Events::shutdownRwEvent     += [] {
             done.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
