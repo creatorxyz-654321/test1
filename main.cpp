@@ -27,10 +27,9 @@ class AttachSync {
     static constexpr float kBoundTol        = 0.02f;
 
     struct Stats {
-        unsigned earlyResynced = 0, earlyMoved = 0;
-        unsigned lateResynced = 0, lateMoved = 0;
-        float earlyMax = 0.0f, lateMax = 0.0f;
-        unsigned pedsAttached = 0, occupantsMoved = 0;
+        unsigned triggers = 0, resynced = 0, moved = 0;
+        float maxMoved = 0.0f;
+        unsigned occupantsMoved = 0, pedsAttached = 0;
         unsigned coronaCands = 0, coronaShifted = 0;
         unsigned evGame = 0, evScripts = 0, evDraw = 0;
     };
@@ -38,8 +37,8 @@ class AttachSync {
 
     static inline FILE* logFile = nullptr;
     static inline unsigned lastBeat = 0;
-    static inline unsigned lateFrame = 0xFFFFFFFF;
-    static inline std::unordered_set<CPhysical*> earlySet, lateSet;
+    static inline unsigned resyncFrame = 0xFFFFFFFF;
+    static inline std::unordered_set<CPhysical*> done;
     static inline bool seenObj = false, seenVeh = false, seenPed = false;
 
     struct Cand { int idx; unsigned id; };
@@ -69,7 +68,6 @@ class AttachSync {
         return true;
     }
 
-    // Express direction v (given in world space) in basis o, rebuild it in basis n.
     static CVector Rebase(const CVector& v, const Basis& o, const Basis& n) {
         float x = Dot(v, o.r), y = Dot(v, o.u), z = Dot(v, o.a);
         return CVector(n.r.x * x + n.u.x * y + n.a.x * z,
@@ -90,6 +88,7 @@ class AttachSync {
         p->m_matrix->pos = np;
         p->UpdateRwMatrix();
         p->UpdateRwFrame();
+        p->UpdateRpHAnim();   // rebuild skeleton matrices from the corrected frame
         stats.occupantsMoved++;
     }
 
@@ -98,8 +97,8 @@ class AttachSync {
         for (int i = 0; i < 8; ++i) MoveOccupant(v->m_apPassengers[i], o, n);
     }
 
-    static void ResyncChain(CPhysical* e, std::unordered_set<CPhysical*>& seen,
-                            unsigned& count, unsigned& over, float& maxMoved, bool moveOccupants) {
+    // Re-position one attachment chain top-down (root first), once per frame.
+    static void ResyncChain(CPhysical* e) {
         CPhysical* chain[kMaxDepth];
         int n = 0;
         for (CPhysical* cur = e; cur && n < kMaxDepth; ) {
@@ -112,11 +111,11 @@ class AttachSync {
             CPhysical* c = chain[i];
             if (!c->m_pAttachedTo || !c->m_pRwObject) continue;
             if (c->m_nType == ENTITY_TYPE_PED && !kFixAttachedPeds) continue;
-            if (!seen.insert(c).second) continue;
+            if (!done.insert(c).second) continue;
 
             Basis oldB{};
             bool haveOld = false;
-            if (moveOccupants && kFixOccupants && c->m_nType == ENTITY_TYPE_VEHICLE)
+            if (kFixOccupants && c->m_nType == ENTITY_TYPE_VEHICLE)
                 haveOld = Capture(c, oldB);
 
             CVector before = c->GetPosition();
@@ -124,9 +123,9 @@ class AttachSync {
             c->UpdateRwMatrix();   // game matrix -> RW frame
             c->UpdateRwFrame();
             float len = (c->GetPosition() - before).Magnitude();
-            count++;
-            if (len > 0.001f) over++;
-            if (len > maxMoved) maxMoved = len;
+            stats.resynced++;
+            if (len > 0.001f) stats.moved++;
+            if (len > stats.maxMoved) stats.maxMoved = len;
 
             if (haveOld && len > 0.0001f) {
                 Basis newB{};
@@ -135,17 +134,18 @@ class AttachSync {
         }
     }
 
+    // Walks the pools (so hidden helper objects are included) and resyncs every attachment.
     static void ResyncAll() {
-        earlySet.clear();
+        done.clear();
         if (auto* pool = CPools::ms_pObjectPool) {
             for (int i = 0; i < pool->m_nSize; ++i) {
                 CObject* o = pool->GetAt(i);
                 if (!o || !o->m_pAttachedTo) continue;
                 if (!seenObj) {
                     seenObj = true;
-                    Log("first attached object (early pass): parent type %d\n", (int)o->m_pAttachedTo->m_nType);
+                    Log("first attached object: parent type %d\n", (int)o->m_pAttachedTo->m_nType);
                 }
-                ResyncChain(o, earlySet, stats.earlyResynced, stats.earlyMoved, stats.earlyMax, true);
+                ResyncChain(o);
             }
         }
         if (auto* pool = CPools::ms_pVehiclePool) {
@@ -154,9 +154,9 @@ class AttachSync {
                 if (!v || !v->m_pAttachedTo) continue;
                 if (!seenVeh) {
                     seenVeh = true;
-                    Log("first attached vehicle (early pass): parent type %d\n", (int)v->m_pAttachedTo->m_nType);
+                    Log("first attached vehicle: parent type %d\n", (int)v->m_pAttachedTo->m_nType);
                 }
-                ResyncChain(v, earlySet, stats.earlyResynced, stats.earlyMoved, stats.earlyMax, true);
+                ResyncChain(v);
             }
         }
         if (auto* pool = CPools::ms_pPedPool) {
@@ -166,21 +166,20 @@ class AttachSync {
                 stats.pedsAttached++;
                 if (!seenPed) {
                     seenPed = true;
-                    Log("first attached ped (early pass): parent type %d\n", (int)p->m_pAttachedTo->m_nType);
+                    Log("first attached ped: parent type %d\n", (int)p->m_pAttachedTo->m_nType);
                 }
-                if (kFixAttachedPeds)
-                    ResyncChain(p, earlySet, stats.earlyResynced, stats.earlyMoved, stats.earlyMax, false);
+                if (kFixAttachedPeds) ResyncChain(p);
             }
         }
     }
 
-    static void OnRender(CPhysical* e) {
-        if (!e || !e->m_pAttachedTo) return;
-        if (lateFrame != (unsigned)CTimer::m_FrameCounter) {
-            lateSet.clear();
-            lateFrame = (unsigned)CTimer::m_FrameCounter;
-        }
-        ResyncChain(e, lateSet, stats.lateResynced, stats.lateMoved, stats.lateMax, true);
+    // Runs once per frame, from the first render event, before any entity is drawn.
+    static void EnsureFrameResync() {
+        unsigned f = (unsigned)CTimer::m_FrameCounter;
+        if (resyncFrame == f) return;
+        resyncFrame = f;
+        stats.triggers++;
+        ResyncAll();
     }
 
     static void OnScripts() {
@@ -206,9 +205,9 @@ class AttachSync {
         stats.coronaCands += (unsigned)cands.size();
     }
 
-    static void OnGameProcess() {
-        stats.evGame++;
-        ResyncAll();
+    // Shifts player-bound script coronas by the player's displacement since script time.
+    // Runs from the first render event as well (gameProcessEvent never fires on this setup).
+    static void ApplyCoronaShift() {
         if (!scriptHave || cands.empty() || !CCoronas::aCoronas) return;
         CPlayerPed* p = FindPlayerPed(-1);
         if (!p) return;
@@ -225,15 +224,20 @@ class AttachSync {
         cands.clear();
     }
 
+    static void OnFirstRender() {
+        unsigned before = stats.triggers;
+        EnsureFrameResync();
+        if (stats.triggers != before) ApplyCoronaShift();
+    }
+
     static void OnDraw() {
         stats.evDraw++;
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (f - lastBeat < 300) return;
         lastBeat = f;
-        Log("frame %u | events game %u scripts %u draw %u | EARLY resynced %u moved %u max %.4f | LATE resynced %u moved %u max %.4f | occupants moved %u | attached peds %u | coronas bound %u shifted %u\n",
-            f, stats.evGame, stats.evScripts, stats.evDraw,
-            stats.earlyResynced, stats.earlyMoved, stats.earlyMax,
-            stats.lateResynced, stats.lateMoved, stats.lateMax,
+        Log("frame %u | events game %u scripts %u draw %u | resync passes %u | resynced %u moved %u max %.4f | occupants moved %u | attached peds %u | coronas bound %u shifted %u\n",
+            f, stats.evGame, stats.evScripts, stats.evDraw, stats.triggers,
+            stats.resynced, stats.moved, stats.maxMoved,
             stats.occupantsMoved, stats.pedsAttached,
             stats.coronaCands, stats.coronaShifted);
         stats = Stats();
@@ -253,15 +257,16 @@ public:
             strcpy_s(path, "AttachSync.log");
         }
         logFile = fopen(path, "w");
-        Log("AttachSync v3 loaded (pool resync, RW sync, occupant follow, corona compensation, event counters)\n");
+        Log("AttachSync v4 loaded (per-frame pool resync from first render event, occupants + skeleton rebuild, corona compensation)\n");
 
         Events::processScriptsEvent += [] { OnScripts(); };
-        Events::gameProcessEvent    += [] { OnGameProcess(); };
-        Events::objectRenderEvent   += [](CObject* o)  { OnRender(o); };
-        Events::vehicleRenderEvent  += [](CVehicle* v) { OnRender(v); };
+        Events::gameProcessEvent    += [] { stats.evGame++; OnFirstRender(); };
+        Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
+        Events::vehicleRenderEvent  += [](CVehicle*) { OnFirstRender(); };
+        Events::pedRenderEvent      += [](CPed*)     { OnFirstRender(); };
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
-            earlySet.clear(); lateSet.clear(); cands.clear();
+            done.clear(); cands.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
