@@ -9,17 +9,23 @@
 #include "CPedIntelligence.h"
 #include "CTaskSimpleHoldEntity.h"
 #include "CPools.h"
+#include "CCoronas.h"
+#include "CRegisteredCorona.h"
 #include <unordered_set>
 #include <unordered_map>
+#include <vector>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <cstdint>
 #include <cmath>
 
 using namespace plugin;
 
 class AttachSync {
     static constexpr int   kMaxDepth      = 8;
+    static constexpr int   kMaxCoronas    = 64;
+    static constexpr float kMaxStep       = 500.0f;
     static constexpr float kPedMaxDist    = 6.0f;
     static constexpr float kCalmPos       = 0.02f;
     static constexpr float kCalmDot       = 0.99995f;
@@ -27,30 +33,39 @@ class AttachSync {
     static constexpr float kStablePos     = 0.01f;
     static constexpr float kStableDot     = 0.9999f;
     static constexpr float kMaxOffset     = 3.0f;
+    static constexpr float kCfgTol        = 0.08f;     // engine pose within this of PedOffset counts as "correct, learn it"
     static constexpr int   kRootGrace     = 120;
     static constexpr int   kTrackGrace    = 120;
+    static constexpr float kLocalTol      = 0.05f;     // a corona is "bound" if its local offset stays this constant
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
-    static inline int  cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1;
-    static inline char iniPath[MAX_PATH] = {};
+    static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1;
+    static inline float cfgCoronaRadius = 6.0f;
+    static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
+    static inline char  iniPath[MAX_PATH] = {};
 
     struct Basis { CVector r, u, a, p; };
     struct Pose  { bool valid = false; CVector pos, r, u, a; };
     struct Track { CPhysical* parent = nullptr; Pose cand, learned; int stable = 0; int missing = 0; };
+    struct Cand  { CPhysical* e = nullptr; bool player = false; unsigned key = 0; Basis s; };
+    struct Binding { int idx = 0; unsigned ckey = 0; CVector scriptPos, local; CPhysical* e = nullptr; bool player = false; };
 
     struct Stats {
         unsigned vehChains = 0, vehMoved = 0, occupants = 0; float vehMax = 0.0f;
-        unsigned heldFrames = 0, pedSeen = 0, pedRebuilt = 0, pedGlobal = 0, pedReverted = 0, pedLearned = 0;
+        unsigned heldFrames = 0, pedSeen = 0, pedRebuilt = 0, pedGlobal = 0, pedAssumed = 0, pedReverted = 0, pedLearned = 0;
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
+        unsigned coronaActive = 0, coronaScriptN = 0, coronaBound = 0, coronaShifted = 0, coronaFresh = 0, candCount = 0;
+        float coronaMax = 0.0f;
     };
     static inline Stats stats;
 
     static inline FILE* logFile = nullptr;
     static inline unsigned lastBeat = 0, resyncFrame = 0xFFFFFFFF;
+    static inline int bindLogged = 0;
     static inline std::unordered_set<CPhysical*> done;
 
     static inline CVector curRenderPos, prevRenderPos;
@@ -58,7 +73,7 @@ class AttachSync {
 
     // grabbed-ped state
     static inline std::unordered_map<CPed*, Track> tracks;
-    static inline Pose globalPose;
+    static inline Pose globalPose, assumedPose;
     static inline CPhysical* cachedRoot = nullptr;
     static inline int rootMissing = 0;
     static inline CPhysical* prevObjRoot = nullptr;
@@ -67,6 +82,13 @@ class AttachSync {
     static inline std::unordered_set<CPed*> heldNow, heldLast, renderedNow, renderedLast;
     static inline bool haveLearnedLog = false;
     static inline CVector learnedLog;
+    static inline float learnedAxes[3] = { 0, 0, 0 };
+
+    // corona state
+    static inline std::vector<Cand> cands;
+    static inline std::vector<Binding> bindings;
+    static inline std::unordered_map<unsigned, Basis> prevBasis, curBasis;
+    static inline std::unordered_map<unsigned long long, CVector> prevLocal, nextLocal;
 
     static void Log(const char* fmt, ...) {
         if (!logFile) return;
@@ -84,8 +106,18 @@ class AttachSync {
         cfgGrabbedPed = GetPrivateProfileIntA("AttachSync", "GrabbedPed", 1, iniPath);
         cfgOccupants  = GetPrivateProfileIntA("AttachSync", "VehicleOccupants", 1, iniPath);
         cfgGlobalPose = GetPrivateProfileIntA("AttachSync", "GlobalPoseFallback", 1, iniPath);
+        cfgPedAligned = GetPrivateProfileIntA("AttachSync", "PedAssumeAligned", 1, iniPath);
+        cfgCoronas    = GetPrivateProfileIntA("AttachSync", "Coronas", 1, iniPath);
+        char buf[96] = {};
+        GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
+        float r = (float)atof(buf);
+        if (r > 0.5f && r < 50.0f) cfgCoronaRadius = r;
+        GetPrivateProfileStringA("AttachSync", "PedOffset", "0.0 -0.2 -0.15", buf, sizeof(buf), iniPath);
+        float x = 0.0f, y = -0.2f, z = -0.15f;
+        if (sscanf(buf, "%f %f %f", &x, &y, &z) == 3) cfgPedOff = CVector(x, y, z);
     }
 
+    // ======================= geometry helpers =======================
     static bool Capture(CPhysical* e, Basis& b) {
         if (!e || !e->m_matrix) return false;
         b.r = e->m_matrix->right; b.u = e->m_matrix->up;
@@ -115,6 +147,14 @@ class AttachSync {
         int depth = 0;
         while (e && e->m_pAttachedTo && depth++ < kMaxDepth) e = e->m_pAttachedTo;
         return e;
+    }
+
+    static bool IsLiveObject(CPhysical* e) {
+        auto* pool = CPools::ms_pObjectPool;
+        if (!pool || !e) return false;
+        for (int i = 0; i < pool->m_nSize; ++i)
+            if ((CPhysical*)pool->GetAt(i) == e) return true;
+        return false;
     }
 
     // ======================= grabbed vehicle + occupants (confirmed working) =======================
@@ -203,8 +243,8 @@ class AttachSync {
     }
 
     // The hold object is already correct at render time and is never modified. The ped's pose relative to the
-    // object (your turret offset + facing) is learned when the engine's placement is exact, and is kept.
-    // While flying, the ped is rebuilt from that pose and the object's current matrix.
+    // object is learned whenever the engine's own placement is trustworthy (object still, or placement matches
+    // PedOffset) and is kept. While the engine's placement lags, the ped is rebuilt from that pose.
     static void HandleGrabbedPeds() {
         heldNow.clear();
         if (!haveCurRender) return;
@@ -213,7 +253,9 @@ class AttachSync {
 
         CPhysical* taskRoot = FindHeldRootViaTask();
         if (taskRoot) { cachedRoot = taskRoot; rootMissing = 0; }
-        else if (cachedRoot && ++rootMissing > kRootGrace) { cachedRoot = nullptr; rootMissing = 0; }
+        else if (cachedRoot) {
+            if (++rootMissing > kRootGrace || !IsLiveObject(cachedRoot)) { cachedRoot = nullptr; rootMissing = 0; }
+        }
         CPhysical* root = cachedRoot;
         if (!root) { havePrevObj = false; return; }
 
@@ -252,14 +294,16 @@ class AttachSync {
             Pose m = Measure(ob, pb);
             if (Similar(m, t.cand)) t.stable++; else t.stable = 0;
             t.cand = m;
-            if (objCalm && t.stable >= kStableFrames && Mag(m.pos) < kMaxOffset) {
+            const bool nearCfg = Mag(m.pos - cfgPedOff) < kCfgTol;
+            if ((objCalm && t.stable >= kStableFrames && Mag(m.pos) < kMaxOffset) || (nearCfg && t.stable >= 2)) {
                 t.learned = m;
                 globalPose = m;
                 stats.pedLearned++;
                 learnedLog = m.pos; haveLearnedLog = true;
+                learnedAxes[0] = m.r.x; learnedAxes[1] = m.u.y; learnedAxes[2] = m.a.z;
             }
 
-            if (objCalm) {
+            if (objCalm) {                       // engine placement is exact while the object is still
                 stats.pedCalmSkip++;
                 stats.pedPlayerPost += dPlayerPre;
                 stats.pedObjPost += dObj;
@@ -267,6 +311,16 @@ class AttachSync {
             }
 
             const Pose* use = t.learned.valid ? &t.learned : ((cfgGlobalPose && globalPose.valid) ? &globalPose : nullptr);
+            bool assumed = false;
+            if (!use && cfgPedAligned) {         // nothing learned: configured offset, ped axes aligned with the object's
+                assumedPose.valid = true;
+                assumedPose.pos = cfgPedOff;
+                assumedPose.r = CVector(1.0f, 0.0f, 0.0f);
+                assumedPose.u = CVector(0.0f, 1.0f, 0.0f);
+                assumedPose.a = CVector(0.0f, 0.0f, 1.0f);
+                use = &assumedPose;
+                assumed = true;
+            }
             if (!use) {
                 stats.pedNoPose++;
                 stats.pedPlayerPost += dPlayerPre;
@@ -274,6 +328,7 @@ class AttachSync {
                 continue;
             }
             if (use == &globalPose) stats.pedGlobal++;
+            if (assumed) stats.pedAssumed++;
 
             p->m_matrix->right = FromLocal(ob, use->r);
             p->m_matrix->up    = FromLocal(ob, use->u);
@@ -282,7 +337,7 @@ class AttachSync {
             p->m_matrix->pos = CVector(ob.p.x + off.x, ob.p.y + off.y, ob.p.z + off.z);
 
             float dPlayer = Mag(p->GetPosition() - curRenderPos);
-            if (dPlayer > kPedMaxDist) {
+            if (dPlayer > kPedMaxDist) {         // would have been lost: undo this frame
                 Restore(p, pb);
                 stats.pedReverted++;
                 dPlayer = Mag(p->GetPosition() - curRenderPos);
@@ -301,7 +356,127 @@ class AttachSync {
         }
     }
 
+    // ======================= coronas (data-only: rewrites CRegisteredCorona::m_vPosn) =======================
+    static unsigned CoronaKey(const CRegisteredCorona& c, int i) {
+        return c.m_dwId ? c.m_dwId : (0x80000000u | (unsigned)i);
+    }
+
+    static bool Moved(const Basis& a, const Basis& b) {
+        return Mag(a.p - b.p) > 0.02f || Dot(a.u, b.u) < 0.99999f || Dot(a.r, b.r) < 0.99999f;
+    }
+
+    // Right after scripts: record the matrix of everything a script could have read a position from.
+    static void CollectCandidates() {
+        cands.clear();
+        prevBasis.swap(curBasis);
+        curBasis.clear();
+        CPhysical* held = FindHeldRootViaTask();
+        auto add = [&](CPhysical* e, bool player) {
+            Basis b{};
+            if (!Capture(e, b)) return;
+            Cand c;
+            c.e = e; c.player = player;
+            c.key = player ? 0xFFFFFFFFu : (unsigned)(uintptr_t)e;
+            c.s = b;
+            cands.push_back(c);
+            curBasis[c.key] = b;
+        };
+        if (CPlayerPed* p = FindPlayerPed(-1)) add(p, true);
+        if (auto* pool = CPools::ms_pObjectPool)
+            for (int i = 0; i < pool->m_nSize; ++i) {
+                CObject* o = pool->GetAt(i);
+                if (o && (o->m_pAttachedTo || (CPhysical*)o == held)) add(o, false);
+            }
+        stats.candCount += (unsigned)cands.size();
+    }
+
+    // A corona whose position, expressed in a candidate's script-time frame, stays constant from frame to frame
+    // was built from that candidate's matrix by a script. World-fixed coronas (street lamps...) never match.
+    static void BindCoronas() {
+        bindings.clear();
+        nextLocal.clear();
+        CRegisteredCorona* arr = CCoronas::aCoronas;
+        if (!arr || !cfgCoronas) { prevLocal.clear(); return; }
+        unsigned active = 0;
+        for (int i = 0; i < kMaxCoronas; ++i) {
+            CRegisteredCorona& c = arr[i];
+            if (!c.m_dwId && !c.m_bRegisteredThisFrame) continue;
+            active++;
+            if (c.m_bAttached) continue;
+            const unsigned ckey = CoronaKey(c, i);
+            const Cand* best = nullptr;
+            CVector bestLocal;
+            float bestMag = 1e9f;
+            for (const Cand& cd : cands) {
+                if (Mag(c.m_vPosn - cd.s.p) > cfgCoronaRadius) continue;
+                CVector local = ToLocal(cd.s, c.m_vPosn - cd.s.p);
+                const unsigned long long k = ((unsigned long long)ckey << 32) | cd.key;
+                nextLocal[k] = local;
+                auto it = prevLocal.find(k);
+                if (it == prevLocal.end()) continue;
+                if (Mag(local - it->second) > kLocalTol) continue;
+                auto pb = prevBasis.find(cd.key);
+                if (pb == prevBasis.end() || !Moved(cd.s, pb->second)) continue;   // not moving: nothing to correct
+                const float m = Mag(local);
+                if (m < bestMag) { bestMag = m; best = &cd; bestLocal = local; }
+            }
+            if (best) {
+                Binding b;
+                b.idx = i; b.ckey = ckey; b.scriptPos = c.m_vPosn; b.local = bestLocal; b.e = best->e; b.player = best->player;
+                bindings.push_back(b);
+                stats.coronaBound++;
+                if (bindLogged < 4) {
+                    bindLogged++;
+                    Log("  corona id %u (slot %d) bound to %s, local offset %.2f %.2f %.2f\n",
+                        c.m_dwId, i, best->player ? "PLAYER" : "OBJECT", bestLocal.x, bestLocal.y, bestLocal.z);
+                }
+            }
+        }
+        prevLocal.swap(nextLocal);
+        stats.coronaActive += active;
+        stats.coronaScriptN++;
+    }
+
+    // At render time (matrices final): move each bound corona to the same local offset in the new frame.
+    static void ApplyCoronas() {
+        if (bindings.empty()) return;
+        CRegisteredCorona* arr = CCoronas::aCoronas;
+        if (!arr) { bindings.clear(); return; }
+
+        std::unordered_set<CPhysical*> live;
+        bool needLive = false;
+        for (const Binding& b : bindings) if (!b.player) { needLive = true; break; }
+        if (needLive)
+            if (auto* pool = CPools::ms_pObjectPool)
+                for (int i = 0; i < pool->m_nSize; ++i) { CObject* o = pool->GetAt(i); if (o) live.insert(o); }
+        CPlayerPed* pl = FindPlayerPed(-1);
+
+        for (const Binding& b : bindings) {
+            CRegisteredCorona& c = arr[b.idx];
+            if (CoronaKey(c, b.idx) != b.ckey) continue;
+            if (Mag(c.m_vPosn - b.scriptPos) > 0.001f) { stats.coronaFresh++; continue; }   // re-registered later: already fresh
+            CPhysical* e = b.player ? (CPhysical*)pl : b.e;
+            if (!e) continue;
+            if (!b.player && !live.count(e)) continue;
+            Basis r{};
+            if (!Capture(e, r)) continue;
+            CVector off = FromLocal(r, b.local);
+            CVector np(r.p.x + off.x, r.p.y + off.y, r.p.z + off.z);
+            const float d = Mag(np - c.m_vPosn);
+            if (d > kMaxStep) continue;
+            c.m_vPosn = np;
+            stats.coronaShifted++;
+            if (d > stats.coronaMax) stats.coronaMax = d;
+        }
+        bindings.clear();
+    }
+
     // ======================= frame driver =======================
+    static void OnScripts() {
+        CollectCandidates();
+        BindCoronas();
+    }
+
     static void OnFirstRender() {
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (resyncFrame == f) return;
@@ -331,6 +506,8 @@ class AttachSync {
         if (cfgGrabbedPed) HandleGrabbedPeds(); else { heldNow.clear(); tracks.clear(); }
         AgeTracks();
         heldLast = heldNow;
+
+        ApplyCoronas();
     }
 
     static void OnDraw() {
@@ -338,20 +515,25 @@ class AttachSync {
         if (f - lastBeat < 300) return;
         lastBeat = f;
         LoadCfg();
+        bindLogged = 0;
         auto avg = [](double s, unsigned n) { return n ? s / n : 0.0; };
-        Log("frame %u | ped %d occ %d global %d | avg step %.3f\n"
+        Log("frame %u | ped %d occ %d cor %d | avg step %.3f\n"
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
-            "   PED held frames %u seen %u rebuilt %u (global pose %u) reverted %u learned %u noPose %u calm %u | root from cache %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
-            "   PED drawn %u, NOT drawn %u | learned local offset %.3f %.3f %.3f\n",
-            f, cfgGrabbedPed, cfgOccupants, cfgGlobalPose, avg(stats.stepSum, stats.nStep),
+            "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
+            "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
+            "   CORONA active at scripts avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n",
+            f, cfgGrabbedPed, cfgOccupants, cfgCoronas, avg(stats.stepSum, stats.nStep),
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
-            stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedReverted, stats.pedLearned,
-            stats.pedNoPose, stats.pedCalmSkip, stats.rootFromCache,
+            stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedAssumed, stats.pedReverted, stats.pedLearned,
+            stats.pedNoPose, stats.pedCalmSkip,
             avg(stats.rootDist, stats.heldFrames),
             avg(stats.pedPlayerPre, stats.pedSeen), avg(stats.pedPlayerPost, stats.pedSeen), stats.pedPostMax,
             avg(stats.pedObjPre, stats.pedSeen), avg(stats.pedObjPost, stats.pedSeen),
             stats.heldRendered, stats.heldCulled,
-            haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f);
+            haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
+            learnedAxes[0], learnedAxes[1], learnedAxes[2],
+            avg(stats.coronaActive, stats.coronaScriptN), avg(stats.candCount, stats.coronaScriptN),
+            stats.coronaBound, stats.coronaShifted, stats.coronaFresh, stats.coronaMax);
         stats = Stats();
     }
 
@@ -371,14 +553,16 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v14 loaded (vehicle chains + grabbed ped only; no code patching of any kind)\n");
+        Log("AttachSync v15 loaded (no code patching; vehicle chains; grabbed ped with configured offset; render-time corona rebase)\n");
 
+        Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
         Events::vehicleRenderEvent  += [](CVehicle*) { OnFirstRender(); };
         Events::pedRenderEvent      += [](CPed* p)   { OnFirstRender(); renderedNow.insert(p); };
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
+            cands.clear(); bindings.clear(); prevBasis.clear(); curBasis.clear(); prevLocal.clear(); nextLocal.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
