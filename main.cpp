@@ -26,25 +26,31 @@ class AttachSync {
     static constexpr float kMinStep       = 0.01f;
     static constexpr float kMaxStep       = 500.0f;
     static constexpr float kPedMaxDist    = 6.0f;      // a grabbed ped farther than this from the player counts as lost
-    static constexpr float kCalmPos       = 0.02f;     // hold object counts as "standing still" below this per-frame move
+    static constexpr float kCalmPos       = 0.02f;     // hold object counts as "still" below this per-frame move
     static constexpr float kCalmDot       = 0.99995f;  // ...and below this per-frame axis change
-    static constexpr int   kCalmFrames    = 3;         // consecutive calm frames before the ped's pose is learned
+    static constexpr int   kStableFrames  = 12;        // engine pose must be identical this many frames before it is learned
+    static constexpr float kStablePos     = 0.01f;
+    static constexpr float kStableDot     = 0.9999f;
     static constexpr float kMaxOffset     = 3.0f;      // ignore learned offsets larger than this
+    static constexpr int   kRootGrace     = 120;       // frames the last held object is remembered if the hold task is not found
+    static constexpr int   kTrackGrace    = 120;       // frames a ped's learned pose is remembered after it disappears
     static constexpr float kUnchangedTol  = 0.001f;
     static constexpr float kBoundRatio    = 0.5f;
     static constexpr float kBoundAbs      = 0.05f;
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames. All default to 1.
-    static inline int  cfgGrabbedPed = 1, cfgOccupants = 1, cfgCoronas = 1;
+    static inline int  cfgGrabbedPed = 1, cfgOccupants = 1, cfgCoronas = 1, cfgGlobalPose = 1;
     static inline char iniPath[MAX_PATH] = {};
 
     struct Basis { CVector r, u, a, p; };
-    struct LocalPose { bool valid = false; CVector pos, r, u, a; int calm = 0; };
+    struct Pose  { bool valid = false; CVector pos, r, u, a; };
+    struct Track { CPhysical* parent = nullptr; Pose cand, learned; int stable = 0; int missing = 0; };
 
     struct Stats {
         unsigned vehChains = 0, vehMoved = 0, occupants = 0; float vehMax = 0.0f;
-        unsigned heldFrames = 0, pedSeen = 0, pedFixed = 0, pedReverted = 0, pedLearned = 0, pedNoPose = 0, pedCalmSkip = 0;
-        unsigned heldRendered = 0, heldCulled = 0;
+        unsigned heldFrames = 0, pedSeen = 0, pedRebuilt = 0, pedGlobal = 0, pedReverted = 0, pedLearned = 0;
+        unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
+        unsigned heldRendered = 0, heldCulled = 0, evGame = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
@@ -63,10 +69,14 @@ class AttachSync {
     static inline std::unordered_map<unsigned, CVector> scriptSnap, prevSnap;
 
     // grabbed-ped state
-    static inline std::unordered_map<CPed*, LocalPose> poses;
-    static inline std::unordered_set<CPed*> heldNow, heldLast, renderedNow, renderedLast;
+    static inline std::unordered_map<CPed*, Track> tracks;
+    static inline Pose globalPose;
+    static inline CPhysical* cachedRoot = nullptr;
+    static inline int rootMissing = 0;
+    static inline CPhysical* prevObjRoot = nullptr;
     static inline Basis prevObj;
     static inline bool havePrevObj = false;
+    static inline std::unordered_set<CPed*> heldNow, heldLast, renderedNow, renderedLast;
     static inline bool haveLearnedLog = false;
     static inline CVector learnedLog;
 
@@ -86,6 +96,7 @@ class AttachSync {
         cfgGrabbedPed = GetPrivateProfileIntA("AttachSync", "GrabbedPed", 1, iniPath);
         cfgOccupants  = GetPrivateProfileIntA("AttachSync", "VehicleOccupants", 1, iniPath);
         cfgCoronas    = GetPrivateProfileIntA("AttachSync", "Coronas", 1, iniPath);
+        cfgGlobalPose = GetPrivateProfileIntA("AttachSync", "GlobalPoseFallback", 1, iniPath);
     }
 
     static bool Capture(CPhysical* e, Basis& b) {
@@ -184,30 +195,60 @@ class AttachSync {
         return static_cast<CPhysical*>(e);
     }
 
+    static Pose Measure(const Basis& ob, const Basis& pb) {
+        Pose m;
+        m.valid = true;
+        m.pos = ToLocal(ob, pb.p - ob.p);
+        m.r = ToLocal(ob, pb.r); m.u = ToLocal(ob, pb.u); m.a = ToLocal(ob, pb.a);
+        return m;
+    }
+
+    static bool Similar(const Pose& a, const Pose& b) {
+        return a.valid && b.valid && Mag(a.pos - b.pos) < kStablePos &&
+               Dot(a.r, b.r) > kStableDot && Dot(a.u, b.u) > kStableDot && Dot(a.a, b.a) > kStableDot;
+    }
+
+    static void AgeTracks() {
+        for (auto it = tracks.begin(); it != tracks.end(); ) {
+            if (heldNow.count(it->first)) { ++it; continue; }
+            if (++it->second.missing > kTrackGrace) it = tracks.erase(it); else ++it;
+        }
+    }
+
     // The hold object is already correct at render time and is never modified. The ped's pose relative to the
-    // object (your turret offset + facing) is learned while the object stands still, because the engine's own
-    // placement is exact then. While moving, the ped is rebuilt from that pose and the object's current matrix,
-    // so the offset is preserved instead of being replaced by PositionAttachedEntity's zero offset.
+    // object (your turret offset + facing) is learned when the engine's placement is exact (object still, pose
+    // identical for kStableFrames frames) and is kept. While flying, the ped is rebuilt from that pose and the
+    // object's current matrix, so offsets are preserved.
     static void HandleGrabbedPeds() {
         heldNow.clear();
         if (!haveCurRender) return;
-        CPhysical* root = FindHeldRootViaTask();
-        Basis ob{};
-        if (!root || !Capture(root, ob)) { poses.clear(); havePrevObj = false; return; }
-
-        bool objCalm = false;
-        if (havePrevObj) {
-            objCalm = Mag(ob.p - prevObj.p) < kCalmPos &&
-                      Dot(ob.r, prevObj.r) > kCalmDot && Dot(ob.u, prevObj.u) > kCalmDot && Dot(ob.a, prevObj.a) > kCalmDot;
-        }
-        prevObj = ob; havePrevObj = true;
-
         auto* pool = CPools::ms_pPedPool;
         if (!pool) return;
-        bool any = false;
+
+        CPhysical* taskRoot = FindHeldRootViaTask();
+        if (taskRoot) { cachedRoot = taskRoot; rootMissing = 0; }
+        else if (cachedRoot && ++rootMissing > kRootGrace) { cachedRoot = nullptr; rootMissing = 0; }
+        CPhysical* root = cachedRoot;
+        if (!root) { havePrevObj = false; return; }
+
+        bool haveOb = false, objCalm = false, any = false;
+        Basis ob{};
+
         for (int i = 0; i < pool->m_nSize; ++i) {
             CPed* p = pool->GetAt(i);
             if (!p || !p->m_pAttachedTo || TopOf(p) != root) continue;
+
+            if (!haveOb) {                                   // first matching ped: read the object (only now)
+                if (!Capture(root, ob)) break;
+                haveOb = true;
+                if (!taskRoot) stats.rootFromCache++;
+                if (havePrevObj && prevObjRoot == root) {
+                    objCalm = Mag(ob.p - prevObj.p) < kCalmPos &&
+                              Dot(ob.r, prevObj.r) > kCalmDot && Dot(ob.u, prevObj.u) > kCalmDot && Dot(ob.a, prevObj.a) > kCalmDot;
+                }
+                prevObj = ob; prevObjRoot = root; havePrevObj = true;
+            }
+
             Basis pb{};
             if (!Capture(p, pb)) continue;
             any = true;
@@ -218,57 +259,64 @@ class AttachSync {
             stats.pedObjPre += dObj;
             stats.pedPlayerPre += dPlayerPre;
 
-            LocalPose& lp = poses[p];
-            lp.calm = objCalm ? lp.calm + 1 : 0;
+            Track& t = tracks[p];
+            if (t.parent != p->m_pAttachedTo) { t = Track(); t.parent = p->m_pAttachedTo; }   // new attachment: forget old pose
+            t.missing = 0;
 
-            if (objCalm) {
-                // Engine placement is exact while the object is still: learn from it, don't touch the ped.
-                if (lp.calm >= kCalmFrames && dObj < kMaxOffset) {
-                    lp.pos = ToLocal(ob, pb.p - ob.p);
-                    lp.r = ToLocal(ob, pb.r); lp.u = ToLocal(ob, pb.u); lp.a = ToLocal(ob, pb.a);
-                    lp.valid = true;
-                    stats.pedLearned++;
-                    learnedLog = lp.pos; haveLearnedLog = true;
-                }
+            // measure the engine's own placement (independent of our edits: the engine re-derives it every frame)
+            Pose m = Measure(ob, pb);
+            if (Similar(m, t.cand)) t.stable++; else t.stable = 0;
+            t.cand = m;
+            if (objCalm && t.stable >= kStableFrames && Mag(m.pos) < kMaxOffset) {
+                t.learned = m;
+                globalPose = m;
+                stats.pedLearned++;
+                learnedLog = m.pos; haveLearnedLog = true;
+            }
+
+            if (objCalm) {                                   // engine placement is exact while the object is still
                 stats.pedCalmSkip++;
                 stats.pedPlayerPost += dPlayerPre;
                 stats.pedObjPost += dObj;
                 continue;
             }
-            if (!lp.valid) {                       // nothing learned yet: leave the engine's pose alone
+
+            const Pose* use = t.learned.valid ? &t.learned : ((cfgGlobalPose && globalPose.valid) ? &globalPose : nullptr);
+            if (!use) {                                      // nothing learned yet: leave the engine's pose alone
                 stats.pedNoPose++;
                 stats.pedPlayerPost += dPlayerPre;
                 stats.pedObjPost += dObj;
                 continue;
             }
+            if (use == &globalPose) stats.pedGlobal++;
 
-            p->m_matrix->right = FromLocal(ob, lp.r);
-            p->m_matrix->up    = FromLocal(ob, lp.u);
-            p->m_matrix->at    = FromLocal(ob, lp.a);
-            CVector off = FromLocal(ob, lp.pos);
+            p->m_matrix->right = FromLocal(ob, use->r);
+            p->m_matrix->up    = FromLocal(ob, use->u);
+            p->m_matrix->at    = FromLocal(ob, use->a);
+            CVector off = FromLocal(ob, use->pos);
             p->m_matrix->pos = CVector(ob.p.x + off.x, ob.p.y + off.y, ob.p.z + off.z);
 
             float dPlayer = Mag(p->GetPosition() - curRenderPos);
-            if (dPlayer > kPedMaxDist) {           // would have been lost: undo this frame
+            if (dPlayer > kPedMaxDist) {                     // would have been lost: undo this frame
                 Restore(p, pb);
                 stats.pedReverted++;
                 dPlayer = Mag(p->GetPosition() - curRenderPos);
+            } else {
+                stats.pedRebuilt++;
             }
             if (p->m_pRwObject) { p->UpdateRwMatrix(); p->UpdateRwFrame(); p->UpdateRpHAnim(); }
-            stats.pedFixed++;
             stats.pedPlayerPost += dPlayer;
             stats.pedObjPost += Mag(p->GetPosition() - ob.p);
             if (dPlayer > stats.pedPostMax) stats.pedPostMax = dPlayer;
         }
+        if (!haveOb) havePrevObj = false;
         if (any) {
             stats.heldFrames++;
             stats.rootDist += Mag(ob.p - curRenderPos);
         }
-        for (auto it = poses.begin(); it != poses.end(); )
-            it = heldNow.count(it->first) ? std::next(it) : poses.erase(it);
     }
 
-    // ================= coronas (unchanged from v10) =================
+    // ================= coronas (unchanged) =================
     static unsigned CoronaKey(const CRegisteredCorona& c, int i) {
         return c.m_dwId ? c.m_dwId : (0x80000000u | (unsigned)i);
     }
@@ -371,7 +419,8 @@ class AttachSync {
                 if (v && v->m_pAttachedTo) ResyncVehicleChain(v);
             }
 
-        if (cfgGrabbedPed) HandleGrabbedPeds(); else heldNow.clear();
+        if (cfgGrabbedPed) HandleGrabbedPeds(); else { heldNow.clear(); tracks.clear(); }
+        AgeTracks();
         heldLast = heldNow;
 
         CountCoronas(1);
@@ -386,14 +435,15 @@ class AttachSync {
         LoadCfg();
         auto avg  = [](double s, unsigned n) { return n ? s / n : 0.0; };
         auto cav  = [](unsigned s, unsigned n) { return n ? (double)s / n : 0.0; };
-        Log("frame %u | cfg ped %d occ %d cor %d | avg step %.3f\n"
+        Log("frame %u | cfg ped %d occ %d cor %d global %d | avg step %.3f | events game %u\n"
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
-            "   PED held frames %u seen %u rebuilt %u reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
+            "   PED held frames %u seen %u rebuilt %u (global pose %u) reverted %u learned %u noPose %u calm %u | root from cache %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u (held peds that never reached the render stage) | learned local offset %.3f %.3f %.3f\n"
             "   CORONA active avg [after scripts %.2f, render %.2f, draw %.2f] max [%u %u %u] | untouched-since-script %u, follows player %u, shifted %u\n",
-            f, cfgGrabbedPed, cfgOccupants, cfgCoronas, avg(stats.stepSum, stats.nStep),
+            f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgGlobalPose, avg(stats.stepSum, stats.nStep), stats.evGame,
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
-            stats.heldFrames, stats.pedSeen, stats.pedFixed, stats.pedReverted, stats.pedLearned, stats.pedNoPose, stats.pedCalmSkip,
+            stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedReverted, stats.pedLearned,
+            stats.pedNoPose, stats.pedCalmSkip, stats.rootFromCache,
             avg(stats.rootDist, stats.heldFrames),
             avg(stats.pedPlayerPre, stats.pedSeen), avg(stats.pedPlayerPost, stats.pedSeen), stats.pedPostMax,
             avg(stats.pedObjPre, stats.pedSeen), avg(stats.pedObjPost, stats.pedSeen),
@@ -422,16 +472,17 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v11 loaded (grabbed ped rebuilt from learned local pose, offsets preserved; draw/cull counters)\n");
+        Log("AttachSync v12 loaded (persistent grabbed-ped pose, stability-based learning, global fallback; draw/cull counters)\n");
 
         Events::processScriptsEvent += [] { OnScripts(); };
+        Events::gameProcessEvent    += [] { stats.evGame++; };      // counter only: tells us whether this hook ever fires here
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
         Events::vehicleRenderEvent  += [](CVehicle*) { OnFirstRender(); };
         Events::pedRenderEvent      += [](CPed* p)   { OnFirstRender(); renderedNow.insert(p); };
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
             done.clear(); scriptSnap.clear(); prevSnap.clear();
-            poses.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
+            tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
