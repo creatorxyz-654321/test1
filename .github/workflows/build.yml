@@ -1,72 +1,148 @@
-name: Build AttachSync v16
+name: Build ASI
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - "main.cpp"
-      - ".github/workflows/build.yml"
   pull_request:
-    paths:
-      - "main.cpp"
-      - ".github/workflows/build.yml"
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: windows-2025-vs2026
-
+    runs-on: windows-2022
     steps:
-      - name: Checkout AttachSync
-        uses: actions/checkout@v6
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Checkout Plugin-SDK
-        uses: actions/checkout@v6
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
         with:
-          repository: DK22Pac/plugin-sdk
-          path: plugin-sdk
-          submodules: recursive
+          arch: x86
 
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v3
+      - name: Get Plugin SDK
+        shell: pwsh
+        run: git clone --depth 1 https://github.com/DK22Pac/plugin-sdk.git C:\plugin-sdk
 
-      - name: Generate Plugin-SDK Visual Studio projects
-        shell: cmd
-        run: |
-          set PLUGIN_SDK_DIR=%GITHUB_WORKSPACE%\plugin-sdk
-          call "plugin-sdk\tools\generate\Visual Studio.bat"
-
-      - name: Create AttachSync project
-        shell: cmd
-        run: |
-          set PLUGIN_SDK_DIR=%GITHUB_WORKSPACE%\plugin-sdk
-          if not exist AttachSync mkdir AttachSync
-          copy /Y main.cpp AttachSync\main.cpp
-          cd AttachSync
-          "%GITHUB_WORKSPACE%\plugin-sdk\tools\premake\premake5.exe" --pluginsdkdir="%PLUGIN_SDK_DIR%" newplugin --name=AttachSync --dir=AttachSync --gtasa --type=ASI vs2022
-
-      - name: Build AttachSync
-        shell: cmd
-        run: |
-          set PLUGIN_SDK_DIR=%GITHUB_WORKSPACE%\plugin-sdk
-          msbuild AttachSync\AttachSync.slnx /property:Configuration=Release /property:Platform=GTA-SA /m /verbosity:minimal
-
-      - name: Collect ASI
+      - name: Generate SDK projects with premake
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path artifact | Out-Null
-          $asi = Get-ChildItem -Path . -Filter "AttachSync.SA.asi" -Recurse | Select-Object -First 1
-          if (-not $asi) {
-            $asi = Get-ChildItem -Path . -Filter "*.asi" -Recurse |
-              Where-Object { $_.Name -like "AttachSync*" } |
-              Select-Object -First 1
-          }
-          if (-not $asi) {
-            Write-Error "AttachSync ASI was not produced."
-          }
-          Copy-Item $asi.FullName artifact\AttachSync.asi
+          $root = "C:\plugin-sdk"
+          "PLUGIN_SDK_DIR=$root" >> $env:GITHUB_ENV
+          $env:PLUGIN_SDK_DIR = $root
+          $pm = Get-ChildItem $root -Recurse -Filter premake5.exe | Select-Object -First 1
+          $lua = Get-ChildItem $root -Recurse -Filter premake5.lua | Select-Object -First 1
+          if (-not $pm -or -not $lua) { throw "premake5.exe or premake5.lua not found" }
+          Push-Location $lua.DirectoryName
+          & $pm.FullName vs2022
+          Pop-Location
 
-      - name: Upload ASI
-        uses: actions/upload-artifact@v6
+      - name: Build SDK static library
+        shell: pwsh
+        run: |
+          $env:PLUGIN_SDK_DIR = "C:\plugin-sdk"
+          $proj = Get-ChildItem C:\plugin-sdk -Recurse -Filter plugin_sa.vcxproj | Select-Object -First 1
+          if (-not $proj) { throw "plugin_sa.vcxproj not found" }
+          msbuild $proj.FullName /p:Configuration=Release /p:Platform=Win32 /m
+          if ($LASTEXITCODE -ne 0) { throw "SDK build failed" }
+
+      - name: Scan SDK headers
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $sdk = "C:\plugin-sdk"
+          function Scan($file, $pattern, $max) {
+            $f = Get-ChildItem $sdk -Recurse -Filter $file -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'plugin_sa|shared' } | Select-Object -First 1
+            if (-not $f) { Write-Host "=== $file : NOT FOUND ==="; return }
+            Write-Host "=== $file ==="
+            Select-String -Path $f.FullName -Pattern $pattern | Select-Object -First $max | ForEach-Object { Write-Host "  $($_.LineNumber): $($_.Line.Trim())" }
+          }
+          Write-Host "=== g_fxMan / FxManager_c globals ==="
+          Get-ChildItem $sdk -Recurse -Include *.h,*.cpp | Select-String -Pattern 'g_fxMan|FxManager_c\s*&|FxManager_c\s*\*' | Select-Object -First 15 | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+          Scan 'CPedIntelligence.h' 'GetTaskHold|m_TaskMgr' 10
+          Scan 'CTaskSimpleHoldEntity.h' 'm_pEntityToHold|m_nBoneFrameId|m_vecPosition' 10
+          Scan 'ePedNode.h' '.' 40
+          Scan 'FxManager_c.h' 'Update|Render|CreateFxSystem|m_fxSystemList|m_apMatrices' 20
+          Scan 'List_c.h' '.' 60
+          Scan 'CCoronas.h' 'aCoronas|NumCoronas|RegisterCorona|UpdateCoronaCoors' 12
+
+      - name: Compile AttachSync.asi
+        shell: pwsh
+        run: |
+          $sdk = "C:\plugin-sdk"
+          $lib = Get-ChildItem $sdk -Recurse -Filter plugin.lib | Where-Object { $_.FullName -match 'Release' } | Select-Object -First 1
+          if (-not $lib) { $lib = Get-ChildItem $sdk -Recurse -Filter plugin.lib | Select-Object -First 1 }
+          if (-not $lib) { throw "plugin.lib not found" }
+
+          $proj = Get-ChildItem $sdk -Recurse -Filter plugin_sa.vcxproj | Select-Object -First 1
+          $pdir = $proj.DirectoryName
+          [xml]$x = Get-Content $proj.FullName
+          $ns = New-Object System.Xml.XmlNamespaceManager($x.NameTable)
+          $ns.AddNamespace('m', 'http://schemas.microsoft.com/developer/msbuild/2003')
+          $groups = $x.SelectNodes("//m:ItemDefinitionGroup[contains(@Condition,'Release') and contains(@Condition,'Win32')]", $ns)
+          if (-not $groups -or $groups.Count -eq 0) {
+            $groups = $x.SelectNodes("//m:ItemDefinitionGroup[contains(@Condition,'Release')]", $ns)
+          }
+
+          $incs = New-Object System.Collections.Generic.List[string]
+          $defs = New-Object System.Collections.Generic.List[string]
+          $std = "/std:c++latest"
+          $rt = "/MT"
+
+          foreach ($g in $groups) {
+            $cl = $g.SelectSingleNode("m:ClCompile", $ns)
+            if (-not $cl) { continue }
+            $n = $cl.SelectSingleNode("m:PreprocessorDefinitions", $ns)
+            if ($n) {
+              foreach ($d in ($n.InnerText -split ';')) {
+                $d = $d.Trim()
+                if ($d -and $d -notmatch '%\(' -and $d -notmatch '\$\(') { $defs.Add($d) }
+              }
+            }
+            $n = $cl.SelectSingleNode("m:AdditionalIncludeDirectories", $ns)
+            if ($n) {
+              foreach ($d in ($n.InnerText -split ';')) {
+                $d = $d.Trim().Replace('$(PLUGIN_SDK_DIR)', $sdk).Replace('$(ProjectDir)', "$pdir\").Replace('$(SolutionDir)', "$pdir\")
+                if (-not $d -or $d -match '%\(' -or $d -match '\$\(') { continue }
+                if (-not [System.IO.Path]::IsPathRooted($d)) { $d = Join-Path $pdir $d }
+                if (Test-Path $d) { $incs.Add((Resolve-Path $d).Path) }
+              }
+            }
+            $n = $cl.SelectSingleNode("m:LanguageStandard", $ns)
+            if ($n -and $n.InnerText -match 'stdcpp(\w+)') { $std = "/std:c++" + $Matches[1] }
+            $n = $cl.SelectSingleNode("m:RuntimeLibrary", $ns)
+            if ($n) {
+              if ($n.InnerText -match 'DLL') { $rt = "/MD" } else { $rt = "/MT" }
+            }
+          }
+
+          foreach ($d in @("$sdk\plugin_sa", "$sdk\plugin_sa\game_sa", "$sdk\shared", "$sdk\shared\game")) {
+            if ((Test-Path $d) -and -not ($incs -contains $d)) { $incs.Add($d) }
+          }
+          foreach ($d in @("GTASA", "PLUGIN_SGV_10US", "_CRT_SECURE_NO_WARNINGS")) {
+            if (-not ($defs -contains $d)) { $defs.Add($d) }
+          }
+
+          $rsp = @()
+          $rsp += $incs | Select-Object -Unique | ForEach-Object { "/I`"$_`"" }
+          $rsp += $defs | Select-Object -Unique | Where-Object { $_ -ne 'NDEBUG' -and $_ -ne '_DEBUG' } | ForEach-Object { "/D$_" }
+          $rsp += $std
+          $rsp += $rt
+          $rsp += "/Zc:__cplusplus"
+          $rsp | Set-Content inc.rsp
+          Write-Host "===== compiler settings ====="
+          Get-Content inc.rsp
+          Write-Host "===== library: $($lib.FullName) ====="
+
+          New-Item -ItemType Directory -Force out | Out-Null
+          cl /nologo /LD /O2 /EHsc "@inc.rsp" main.cpp /Fe:out\AttachSync.dll /link /MACHINE:X86 $lib.FullName d3d9.lib user32.lib winmm.lib
+          if ($LASTEXITCODE -ne 0) { throw "cl failed with exit code $LASTEXITCODE" }
+
+          if (Test-Path out\AttachSync.dll) { Move-Item out\AttachSync.dll out\AttachSync.asi -Force }
+          Write-Host "===== contents of out ====="
+          Get-ChildItem out -Recurse | Select-Object FullName, Length
+          if (-not (Test-Path out\AttachSync.asi)) { throw "AttachSync.asi was not produced" }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: AttachSync-v16
-          path: artifact\AttachSync.asi
+          name: AttachSync
+          path: out/AttachSync.asi
+          if-no-files-found: error
