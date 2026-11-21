@@ -9,6 +9,7 @@
 #include "CPedIntelligence.h"
 #include "CTaskSimpleHoldEntity.h"
 #include "CPools.h"
+#include "CRenderer.h"
 #include "CCoronas.h"
 #include "CRegisteredCorona.h"
 #include <unordered_set>
@@ -42,6 +43,7 @@ class AttachSync {
     static constexpr float kReapplyDot    = 0.99999f;
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
+    static inline int   cfgEarlyHook = 1;
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
     static inline float cfgCoronaRadius = 6.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
@@ -59,7 +61,7 @@ class AttachSync {
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
-        unsigned coronaDrawSum = 0, drawN = 0, gpCalls = 0;
+        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
@@ -114,6 +116,7 @@ class AttachSync {
         cfgPedAligned = GetPrivateProfileIntA("AttachSync", "PedAssumeAligned", 1, iniPath);
         cfgCoronas    = GetPrivateProfileIntA("AttachSync", "Coronas", 1, iniPath);
         cfgRootResync = GetPrivateProfileIntA("AttachSync", "RootResync", 1, iniPath);
+        cfgEarlyHook  = GetPrivateProfileIntA("AttachSync", "EarlyHook", 1, iniPath);
         char buf[96] = {};
         GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
         float r = (float)atof(buf);
@@ -391,7 +394,7 @@ class AttachSync {
         prevObjs.swap(curObjs);
         curObjs.clear();
 
-        // remember where each held ped ended up relative to the player (used by OnGameProcess for visibility)
+        // remember where each held ped ended up relative to the player (used by EarlyPlaceHeld for visibility)
         heldOffsets.clear();
         for (CPed* hp : heldNow) {
             Basis fb{};
@@ -519,16 +522,15 @@ class AttachSync {
     // ======================= frame driver =======================
     static void OnScripts() {
         CollectCandidates();   // script-time matrices; coronas are bound to them later, once this frame's registrations exist
-        OnGameProcess(false);  // hedge: harmless if the engine repositions the ped afterwards, useful if this event fires late
     }
 
     // After the game's own update, before the visibility scan. The held ped is still where the engine's lagging
     // attachment left it, which at high speed is outside the view, so the game culls it and the render-time fix
     // never runs. Put it back near the player (same offset as last frame's final pose) so visibility is judged
     // at roughly the right place. The exact pose is still rebuilt at render time.
-    static void OnGameProcess(bool fromGameProcess) {
-        if (fromGameProcess) stats.gpCalls++;
-        if (!cfgGrabbedPed || heldOffsets.empty()) return;
+    static void EarlyPlaceHeld() {
+        stats.hookCalls++;
+        if (!cfgGrabbedPed || !cfgEarlyHook || heldOffsets.empty()) return;
         CPlayerPed* pl = FindPlayerPed(-1);
         auto* pool = CPools::ms_pPedPool;
         if (!pl || !pool) return;
@@ -541,6 +543,29 @@ class AttachSync {
             p->m_matrix->pos = CVector(pp.x + it->second.x, pp.y + it->second.y, pp.z + it->second.z);
             stats.pedEarly++;
         }
+    }
+
+    // gameProcessEvent never fired here and processScriptsEvent runs before the world update (the engine overwrites
+    // anything placed there), so the early placement needs the point right before the visibility scan. That is the
+    // single call to CRenderer::ConstructRenderList inside the game's main loop. It is located by scanning for a
+    // CALL whose target is exactly that function and is only redirected if exactly one such call is found.
+    static void __cdecl ConstructRenderListHook() {
+        EarlyPlaceHeld();
+        CRenderer::ConstructRenderList();
+    }
+
+    static bool InstallEarlyHook() {
+        const unsigned target = 0x5556E0;                     // CRenderer::ConstructRenderList (GTA SA 1.0 US)
+        unsigned hits = 0, where = 0;
+        for (unsigned a = 0x53E800; a < 0x53EC40; ++a) {
+            if (*(const unsigned char*)a != 0xE8) continue;
+            const int rel = *(const int*)(a + 1);
+            if ((unsigned)(a + 5 + rel) == target) { where = a; hits++; }
+        }
+        if (hits != 1) { Log("early hook NOT installed: found %u candidate calls (expected 1)\n", hits); return false; }
+        plugin::patch::RedirectCall(where, ConstructRenderListHook);
+        Log("early hook installed at 0x%X\n", where);
+        return true;
     }
 
     static void OnFirstRender() {
@@ -610,7 +635,7 @@ class AttachSync {
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
             "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n"
-            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | gameProcess calls %u | held offsets %u\n",
+            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
             stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedAssumed, stats.pedReverted, stats.pedLearned,
@@ -623,7 +648,7 @@ class AttachSync {
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
             stats.coronaBound, stats.coronaShifted, stats.coronaFresh, stats.coronaMax,
-            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.gpCalls, (unsigned)heldOffsets.size());
+            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size());
         if (CRegisteredCorona* ca = CCoronas::aCoronas) {          // snapshot of live coronas, to see what the scripts actually register
             CPlayerPed* pl = FindPlayerPed(-1);
             int shown = 0;
@@ -653,14 +678,15 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v18 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v19 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+
+        if (cfgEarlyHook) InstallEarlyHook();
 
         Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
         Events::vehicleRenderEvent  += [](CVehicle*) { OnFirstRender(); };
         Events::pedRenderEvent      += [](CPed* p)   { OnPedRender(p); };
         Events::drawingEvent        += [] { OnDraw(); };
-        Events::gameProcessEvent    += [] { OnGameProcess(true); };
         Events::shutdownRwEvent     += [] {
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
             fixedPeds.clear(); prevObjs.clear(); curObjs.clear(); heldOffsets.clear();
