@@ -43,7 +43,7 @@ class AttachSync {
     static constexpr float kReapplyDot    = 0.99999f;
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
-    static inline int   cfgEarlyHook = 1;
+    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1;
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
     static inline float cfgCoronaRadius = 6.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
@@ -117,6 +117,7 @@ class AttachSync {
         cfgCoronas    = GetPrivateProfileIntA("AttachSync", "Coronas", 1, iniPath);
         cfgRootResync = GetPrivateProfileIntA("AttachSync", "RootResync", 1, iniPath);
         cfgEarlyHook  = GetPrivateProfileIntA("AttachSync", "EarlyHook", 1, iniPath);
+        cfgEarlySector = GetPrivateProfileIntA("AttachSync", "EarlySectorRefresh", 1, iniPath);
         char buf[96] = {};
         GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
         float r = (float)atof(buf);
@@ -541,6 +542,10 @@ class AttachSync {
             auto it = heldOffsets.find(p);
             if (it == heldOffsets.end()) continue;
             p->m_matrix->pos = CVector(pp.x + it->second.x, pp.y + it->second.y, pp.z + it->second.z);
+            // The world-sector lists the visibility scan walks still hold the ped where the engine left it (one
+            // frame behind). At very high speed that sector is already out of view, so the ped is never even
+            // considered. Re-register it at the corrected position.
+            if (cfgEarlySector) p->RemoveAndAdd();
             stats.pedEarly++;
         }
     }
@@ -678,7 +683,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v19 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v20 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         if (cfgEarlyHook) InstallEarlyHook();
 
