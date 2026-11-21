@@ -58,7 +58,7 @@ class AttachSync {
         unsigned heldFrames = 0, pedSeen = 0, pedRebuilt = 0, pedGlobal = 0, pedAssumed = 0, pedReverted = 0, pedLearned = 0;
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
-        unsigned pedMultiPass = 0, pedReapplied = 0, vehReapplied = 0, rootResynced = 0;
+        unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
@@ -82,7 +82,6 @@ class AttachSync {
     static inline int rootMissing = 0;
     static inline std::unordered_map<CPhysical*, Basis> prevObjs, curObjs;   // per-root matrices for the "object is still" test
     static inline std::unordered_map<CPed*, Basis> fixedPeds;                // final matrix we set this frame (reapplied on later render passes)
-    static inline std::unordered_map<CVehicle*, Basis> fixedVehs;            // same for attached vehicles
     static inline std::unordered_set<CPed*> heldNow, heldLast, renderedNow, renderedLast;
     static inline bool haveLearnedLog = false;
     static inline CVector learnedLog;
@@ -217,12 +216,6 @@ class AttachSync {
                 Basis newB{};
                 if (Capture(c, newB)) MoveOccupants(static_cast<CVehicle*>(c), oldB, newB);
             }
-
-            // remember the final matrix so a later render pass (e.g. thermal) can restore it if something overwrote it
-            if (c->m_nType == ENTITY_TYPE_VEHICLE) {
-                Basis fb{};
-                if (Capture(c, fb)) fixedVehs[static_cast<CVehicle*>(c)] = fb;
-            }
         }
     }
 
@@ -238,16 +231,13 @@ class AttachSync {
         return static_cast<CPhysical*>(e);
     }
 
-    // Walk up from the ped. The root is the held object (task), or the first object whose own parent is nothing
-    // or a ped (the player). This works whether or not a hold task exists and whether or not the object is attached.
-    static CPhysical* ResolveRoot(CPed* p, CPhysical* taskRoot) {
+    // Walk up from the ped. The root is the held object (task), or an object attached to the player ped.
+    // Peds attached to any other object (mission peds, scripted props...) are NOT grabbed peds and are left alone.
+    static CPhysical* ResolveRoot(CPed* p, CPhysical* taskRoot, CPhysical* player) {
         CPhysical* e = p->m_pAttachedTo;
         for (int d = 0; e && d < kMaxDepth; ++d) {
             if (e == taskRoot) return e;
-            if (e->m_nType == ENTITY_TYPE_OBJECT) {
-                CPhysical* up = e->m_pAttachedTo;
-                if (!up || up->m_nType == ENTITY_TYPE_PED) return e;
-            }
+            if (e->m_nType == ENTITY_TYPE_OBJECT && player && e->m_pAttachedTo == player) return e;
             e = e->m_pAttachedTo;
         }
         return nullptr;
@@ -287,6 +277,7 @@ class AttachSync {
         if (taskRoot) { cachedRoot = taskRoot; rootMissing = 0; }
         else if (cachedRoot && (++rootMissing > kRootGrace || !IsLiveObject(cachedRoot))) { cachedRoot = nullptr; rootMissing = 0; }
 
+        CPhysical* player = FindPlayerPed(-1);
         struct RootInfo { Basis b; bool calm = false; };
         std::unordered_map<CPhysical*, RootInfo> roots;
         curObjs.clear();
@@ -294,14 +285,14 @@ class AttachSync {
         for (int i = 0; i < pool->m_nSize; ++i) {
             CPed* p = pool->GetAt(i);
             if (!p || !p->m_pAttachedTo) continue;
-            CPhysical* root = ResolveRoot(p, cachedRoot);
+            CPhysical* root = ResolveRoot(p, cachedRoot, player);
             if (!root) continue;
 
             auto rit = roots.find(root);
             if (rit == roots.end()) {
                 // An object attached straight to a ped is positioned by the engine before the ped's final pose: refresh it.
                 if (cfgRootResync && root != cachedRoot && root->m_pAttachedTo &&
-                    root->m_pAttachedTo->m_nType == ENTITY_TYPE_PED && root->m_pRwObject) {
+                    root->m_pAttachedTo == player && root->m_pRwObject) {
                     root->PositionAttachedEntity();
                     root->UpdateRwMatrix();
                     root->UpdateRwFrame();
@@ -525,7 +516,6 @@ class AttachSync {
         if (resyncFrame == f) return;
         resyncFrame = f;
         done.clear();
-        fixedVehs.clear();
 
         renderedLast.swap(renderedNow);
         renderedNow.clear();
@@ -555,8 +545,8 @@ class AttachSync {
         ApplyCoronas();
     }
 
-    // Per-entity render hooks. The frame-level fix runs on the first render event; these re-check each entity
-    // right before it is drawn, so a second pass (thermal / heat vision) or anything that overwrote the matrix
+    // Per-entity render hooks. The frame-level fix runs on the first render event; this re-checks each grabbed
+    // ped right before it is drawn, so a second pass (thermal / heat vision) or anything that overwrote the matrix
     // in between gets the same corrected pose again.
     static void OnPedRender(CPed* p) {
         OnFirstRender();
@@ -568,17 +558,6 @@ class AttachSync {
         Restore(p, it->second);
         if (p->m_pRwObject) { p->UpdateRwMatrix(); p->UpdateRwFrame(); p->UpdateRpHAnim(); }
         stats.pedReapplied++;
-    }
-
-    static void OnVehicleRender(CVehicle* v) {
-        OnFirstRender();
-        auto it = fixedVehs.find(v);
-        if (it == fixedVehs.end()) return;
-        Basis cur{};
-        if (!Capture(v, cur) || !Differs(cur, it->second)) return;
-        Restore(v, it->second);
-        if (v->m_pRwObject) { v->UpdateRwMatrix(); v->UpdateRwFrame(); }
-        stats.vehReapplied++;
     }
 
     static void OnDraw() {
@@ -593,7 +572,7 @@ class AttachSync {
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
             "   CORONA active at scripts avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n"
-            "   RENDER ped multi-pass %u | ped reapplied %u | veh reapplied %u | root resynced %u | root not from task %u\n",
+            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
             stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedAssumed, stats.pedReverted, stats.pedLearned,
@@ -606,7 +585,7 @@ class AttachSync {
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.candCount, stats.coronaScriptN),
             stats.coronaBound, stats.coronaShifted, stats.coronaFresh, stats.coronaMax,
-            stats.pedMultiPass, stats.pedReapplied, stats.vehReapplied, stats.rootResynced, stats.rootFromCache);
+            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache);
         stats = Stats();
     }
 
@@ -630,12 +609,12 @@ public:
 
         Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
-        Events::vehicleRenderEvent  += [](CVehicle* v) { OnVehicleRender(v); };
+        Events::vehicleRenderEvent  += [](CVehicle*) { OnFirstRender(); };
         Events::pedRenderEvent      += [](CPed* p)   { OnPedRender(p); };
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
-            fixedPeds.clear(); fixedVehs.clear(); prevObjs.clear(); curObjs.clear();
+            fixedPeds.clear(); prevObjs.clear(); curObjs.clear();
             cands.clear(); bindings.clear(); prevBasis.clear(); curBasis.clear(); prevLocal.clear(); nextLocal.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
