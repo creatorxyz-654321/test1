@@ -58,7 +58,8 @@ class AttachSync {
         unsigned heldFrames = 0, pedSeen = 0, pedRebuilt = 0, pedGlobal = 0, pedAssumed = 0, pedReverted = 0, pedLearned = 0;
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
-        unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0;
+        unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
+        unsigned coronaDrawSum = 0, drawN = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
@@ -82,6 +83,7 @@ class AttachSync {
     static inline int rootMissing = 0;
     static inline std::unordered_map<CPhysical*, Basis> prevObjs, curObjs;   // per-root matrices for the "object is still" test
     static inline std::unordered_map<CPed*, Basis> fixedPeds;                // final matrix we set this frame (reapplied on later render passes)
+    static inline std::unordered_map<CPed*, CVector> heldOffsets;            // held ped position relative to the player, from the last final frame
     static inline std::unordered_set<CPed*> heldNow, heldLast, renderedNow, renderedLast;
     static inline bool haveLearnedLog = false;
     static inline CVector learnedLog;
@@ -388,6 +390,15 @@ class AttachSync {
         }
         prevObjs.swap(curObjs);
         curObjs.clear();
+
+        // remember where each held ped ended up relative to the player (used by OnGameProcess for visibility)
+        heldOffsets.clear();
+        for (CPed* hp : heldNow) {
+            Basis fb{};
+            if (!Capture(hp, fb)) continue;
+            CVector off = fb.p - curRenderPos;
+            if (Mag(off) < kPedMaxDist) heldOffsets[hp] = off;
+        }
     }
 
     // ======================= coronas (data-only: rewrites CRegisteredCorona::m_vPosn) =======================
@@ -507,8 +518,27 @@ class AttachSync {
 
     // ======================= frame driver =======================
     static void OnScripts() {
-        CollectCandidates();
-        BindCoronas();
+        CollectCandidates();   // script-time matrices; coronas are bound to them later, once this frame's registrations exist
+    }
+
+    // After the game's own update, before the visibility scan. The held ped is still where the engine's lagging
+    // attachment left it, which at high speed is outside the view, so the game culls it and the render-time fix
+    // never runs. Put it back near the player (same offset as last frame's final pose) so visibility is judged
+    // at roughly the right place. The exact pose is still rebuilt at render time.
+    static void OnGameProcess() {
+        if (!cfgGrabbedPed || heldOffsets.empty()) return;
+        CPlayerPed* pl = FindPlayerPed(-1);
+        auto* pool = CPools::ms_pPedPool;
+        if (!pl || !pool) return;
+        const CVector pp = pl->GetPosition();
+        for (int i = 0; i < pool->m_nSize; ++i) {
+            CPed* p = pool->GetAt(i);
+            if (!p || !p->m_matrix || !p->m_pAttachedTo) continue;
+            auto it = heldOffsets.find(p);
+            if (it == heldOffsets.end()) continue;
+            p->m_matrix->pos = CVector(pp.x + it->second.x, pp.y + it->second.y, pp.z + it->second.z);
+            stats.pedEarly++;
+        }
     }
 
     static void OnFirstRender() {
@@ -538,10 +568,11 @@ class AttachSync {
             }
 
         if (cfgGrabbedPed) HandleGrabbedPeds();
-        else { heldNow.clear(); tracks.clear(); fixedPeds.clear(); prevObjs.clear(); }
+        else { heldNow.clear(); tracks.clear(); fixedPeds.clear(); prevObjs.clear(); heldOffsets.clear(); }
         AgeTracks();
         heldLast = heldNow;
 
+        BindCoronas();     // render time: every registration of this frame exists now
         ApplyCoronas();
     }
 
@@ -561,6 +592,11 @@ class AttachSync {
     }
 
     static void OnDraw() {
+        if (CRegisteredCorona* ca = CCoronas::aCoronas) {
+            unsigned n = 0;
+            for (int i = 0; i < kMaxCoronas; ++i) if (ca[i].m_dwId) n++;
+            stats.coronaDrawSum += n; stats.drawN++;
+        }
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (f - lastBeat < 300) return;
         lastBeat = f;
@@ -571,8 +607,8 @@ class AttachSync {
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
-            "   CORONA active at scripts avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n"
-            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u\n",
+            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n"
+            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
             stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedAssumed, stats.pedReverted, stats.pedLearned,
@@ -583,9 +619,9 @@ class AttachSync {
             stats.heldRendered, stats.heldCulled,
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
-            avg(stats.coronaActive, stats.coronaScriptN), avg(stats.candCount, stats.coronaScriptN),
+            avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
             stats.coronaBound, stats.coronaShifted, stats.coronaFresh, stats.coronaMax,
-            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache);
+            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly);
         stats = Stats();
     }
 
@@ -605,16 +641,17 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v16 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v17 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
         Events::vehicleRenderEvent  += [](CVehicle*) { OnFirstRender(); };
         Events::pedRenderEvent      += [](CPed* p)   { OnPedRender(p); };
         Events::drawingEvent        += [] { OnDraw(); };
+        Events::gameProcessEvent    += [] { OnGameProcess(); };
         Events::shutdownRwEvent     += [] {
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
-            fixedPeds.clear(); prevObjs.clear(); curObjs.clear();
+            fixedPeds.clear(); prevObjs.clear(); curObjs.clear(); heldOffsets.clear();
             cands.clear(); bindings.clear(); prevBasis.clear(); curBasis.clear(); prevLocal.clear(); nextLocal.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
