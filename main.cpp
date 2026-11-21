@@ -559,7 +559,9 @@ class AttachSync {
                 VisInfo vi;
                 vi.dist = Mag(d);
                 vi.cosA = vi.dist > 0.001f ? Dot(d, cm.up) / vi.dist : 1.0f;
-                vi.vis = p->m_bIsVisible != 0;
+                // CEntity::m_nFlags sits right after m_pRwObject; bit 7 is "is visible". Read raw: this SDK build names no such member.
+                const unsigned flags = *reinterpret_cast<const unsigned*>(reinterpret_cast<const char*>(&p->m_pRwObject) + sizeof(void*));
+                vi.vis = (flags & 0x80u) != 0;
                 visCur[p] = vi;
             }
             stats.pedEarly++;
