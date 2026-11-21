@@ -62,7 +62,7 @@ class AttachSync {
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
-        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0;
+        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0;
         unsigned ndN = 0, ndBehind = 0, ndInvisible = 0, dN = 0;
         double ndCos = 0, ndDist = 0, dCos = 0, dDist = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
@@ -451,6 +451,7 @@ class AttachSync {
                 if (o && (o->m_pAttachedTo || (CPhysical*)o == held)) add(o, false);
             }
         stats.candCount += (unsigned)cands.size();
+        if ((unsigned)cands.size() > stats.candMax) stats.candMax = (unsigned)cands.size();
     }
 
     // A corona whose position, expressed in a candidate's script-time frame, stays constant from frame to frame
@@ -614,14 +615,23 @@ class AttachSync {
         haveSnap = false;
         CRegisteredCorona* arr = CCoronas::aCoronas;
         if (!arr || !cfgCoronas) return;
+        unsigned nFlag = 0, nId = 0;
+        for (int i = 0; i < kMaxCoronas; ++i) {
+            if (arr[i].m_bRegisteredThisFrame) nFlag++;
+            if (arr[i].m_dwId) nId++;
+        }
+        // Normally the "registered this frame" flag marks what scripts registered. If the game already cleared it by
+        // now (flag count 0) but coronas exist, fall back to every live corona.
+        const bool byFlag = nFlag > 0;
         unsigned n = 0;
         for (int i = 0; i < kMaxCoronas; ++i) {
             const CRegisteredCorona& c = arr[i];
-            snapValid[i] = c.m_bRegisteredThisFrame != 0;
+            snapValid[i] = byFlag ? (c.m_bRegisteredThisFrame != 0) : (c.m_dwId != 0);
             if (snapValid[i]) { snapId[i] = c.m_dwId; snapPos[i] = c.m_vPosn; n++; }
         }
         haveSnap = true;
         stats.coronaSnapSum += n;
+        stats.coronaSnapIdSum += nId;
     }
 
     static void __cdecl ConstructRenderListHook() {
@@ -716,11 +726,14 @@ class AttachSync {
         LoadCfg();
         bindLogged = 0;
         auto avg = [](double s, unsigned n) { return n ? s / n : 0.0; };
+        unsigned heatObjs = 0;
+        if (auto* op = CPools::ms_pObjectPool)
+            for (int i = 0; i < op->m_nSize; ++i) { CObject* o = op->GetAt(i); if (o && o->m_nModelIndex == 3106) heatObjs++; }
         Log("frame %u | ped %d occ %d cor %d rootsync %d | avg step %.3f\n"
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
-            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f\n"
+            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f)\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4)\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
@@ -734,7 +747,7 @@ class AttachSync {
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
-            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls),
+            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), heatObjs, stats.candMax,
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible);
@@ -767,7 +780,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v23 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v24 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         if (cfgEarlyHook) InstallEarlyHook();
 
