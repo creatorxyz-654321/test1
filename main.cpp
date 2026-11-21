@@ -44,9 +44,9 @@ class AttachSync {
     static constexpr float kReapplyDot    = 0.99999f;
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
-    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1;
+    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1;
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
-    static inline float cfgCoronaRadius = 6.0f;
+    static inline float cfgCoronaRadius = 6.0f, cfgBlindRadius = 3.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
     static inline char  iniPath[MAX_PATH] = {};
 
@@ -62,7 +62,7 @@ class AttachSync {
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
-        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0;
+        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0;
         unsigned ndN = 0, ndBehind = 0, ndInvisible = 0, dN = 0;
         double ndCos = 0, ndDist = 0, dCos = 0, dDist = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
@@ -97,6 +97,10 @@ class AttachSync {
     static inline float learnedAxes[3] = { 0, 0, 0 };
 
     // corona state
+    static inline bool haveSnap = false;                                       // set by the pre-visibility hook, consumed by BindCoronas
+    static inline bool snapValid[kMaxCoronas] = {};
+    static inline unsigned snapId[kMaxCoronas] = {};
+    static inline CVector snapPos[kMaxCoronas];
     static inline std::vector<Cand> cands;
     static inline std::vector<Binding> bindings;
     static inline std::unordered_map<unsigned, Basis> prevBasis, curBasis;
@@ -124,10 +128,14 @@ class AttachSync {
         cfgEarlyHook  = GetPrivateProfileIntA("AttachSync", "EarlyHook", 1, iniPath);
         cfgEarlySector = GetPrivateProfileIntA("AttachSync", "EarlySectorRefresh", 1, iniPath);
         cfgForceVisible = GetPrivateProfileIntA("AttachSync", "ForceHeldVisible", 1, iniPath);
+        cfgCoronaBlind = GetPrivateProfileIntA("AttachSync", "CoronaBlind", 1, iniPath);
         char buf[96] = {};
         GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
         float r = (float)atof(buf);
         if (r > 0.5f && r < 50.0f) cfgCoronaRadius = r;
+        GetPrivateProfileStringA("AttachSync", "CoronaBlindRadius", "3.0", buf, sizeof(buf), iniPath);
+        r = (float)atof(buf);
+        if (r > 0.2f && r < 50.0f) cfgBlindRadius = r;
         GetPrivateProfileStringA("AttachSync", "PedOffset", "0.0 -0.2 -0.15", buf, sizeof(buf), iniPath);
         float x = 0.0f, y = -0.2f, z = -0.15f;
         if (sscanf(buf, "%f %f %f", &x, &y, &z) == 3) cfgPedOff = CVector(x, y, z);
@@ -451,13 +459,17 @@ class AttachSync {
         bindings.clear();
         nextLocal.clear();
         CRegisteredCorona* arr = CCoronas::aCoronas;
-        if (!arr || !cfgCoronas) { prevLocal.clear(); return; }
+        if (!arr || !cfgCoronas) { prevLocal.clear(); haveSnap = false; return; }
+        const bool useSnap = haveSnap;
         unsigned active = 0;
         for (int i = 0; i < kMaxCoronas; ++i) {
             CRegisteredCorona& c = arr[i];
             if (!c.m_dwId && !c.m_bRegisteredThisFrame) continue;
             active++;
             if (c.m_bAttached) continue;
+            // Only coronas that already existed before this frame's PreRender (i.e. registered by scripts / the update)
+            // and have not been re-registered since. Street lamps and vehicle lights are registered later and stay out.
+            if (useSnap && (!snapValid[i] || snapId[i] != c.m_dwId || Mag(c.m_vPosn - snapPos[i]) > 0.001f)) continue;
             const unsigned ckey = CoronaKey(c, i);
             const Cand* best = nullptr;
             CVector bestLocal;
@@ -475,19 +487,39 @@ class AttachSync {
                 const float m = Mag(local);
                 if (m < bestMag) { bestMag = m; best = &cd; bestLocal = local; }
             }
+            bool blind = false;
+            if (!best && cfgCoronaBlind) {
+                // No identity needed: take the nearest candidate that the engine moved after the script read its matrix.
+                // Rigidly attached objects share the same frame-to-frame transform, so any of them gives the same result.
+                float bestD = cfgBlindRadius;
+                CPlayerPed* plr = FindPlayerPed(-1);
+                for (const Cand& cd : cands) {
+                    const float d = Mag(c.m_vPosn - cd.s.p);
+                    if (d >= bestD) continue;
+                    CPhysical* e = cd.player ? (CPhysical*)plr : cd.e;
+                    if (!e || (!cd.player && !IsLiveObject(e))) continue;
+                    Basis now{};
+                    if (!Capture(e, now)) continue;
+                    if (Mag(now.p - cd.s.p) < 0.02f && Dot(now.u, cd.s.u) > 0.99999f && Dot(now.r, cd.s.r) > 0.99999f) continue;
+                    bestD = d; best = &cd; bestLocal = ToLocal(cd.s, c.m_vPosn - cd.s.p);
+                }
+                blind = best != nullptr;
+            }
             if (best) {
                 Binding b;
                 b.idx = i; b.ckey = ckey; b.scriptPos = c.m_vPosn; b.local = bestLocal; b.e = best->e; b.player = best->player;
                 bindings.push_back(b);
                 stats.coronaBound++;
+                if (blind) stats.coronaBlind++;
                 if (bindLogged < 4) {
                     bindLogged++;
-                    Log("  corona id %u (slot %d) bound to %s, local offset %.2f %.2f %.2f\n",
-                        c.m_dwId, i, best->player ? "PLAYER" : "OBJECT", bestLocal.x, bestLocal.y, bestLocal.z);
+                    Log("  corona id %u (slot %d) bound to %s%s, local offset %.2f %.2f %.2f\n",
+                        c.m_dwId, i, best->player ? "PLAYER" : "OBJECT", blind ? " (blind)" : "", bestLocal.x, bestLocal.y, bestLocal.z);
                 }
             }
         }
         prevLocal.swap(nextLocal);
+        haveSnap = false;
         stats.coronaActive += active;
         stats.coronaScriptN++;
     }
@@ -577,7 +609,23 @@ class AttachSync {
     // anything placed there), so the early placement needs the point right before the visibility scan. That is the
     // single call to CRenderer::ConstructRenderList inside the game's main loop. It is located by scanning for a
     // CALL whose target is exactly that function and is only redirected if exactly one such call is found.
+    // Taken right before PreRender: at this point the corona list holds only what scripts and the game update registered.
+    static void SnapshotCoronas() {
+        haveSnap = false;
+        CRegisteredCorona* arr = CCoronas::aCoronas;
+        if (!arr || !cfgCoronas) return;
+        unsigned n = 0;
+        for (int i = 0; i < kMaxCoronas; ++i) {
+            const CRegisteredCorona& c = arr[i];
+            snapValid[i] = c.m_bRegisteredThisFrame != 0;
+            if (snapValid[i]) { snapId[i] = c.m_dwId; snapPos[i] = c.m_vPosn; n++; }
+        }
+        haveSnap = true;
+        stats.coronaSnapSum += n;
+    }
+
     static void __cdecl ConstructRenderListHook() {
+        SnapshotCoronas();
         EarlyPlaceHeld();
         CRenderer::ConstructRenderList();
     }
@@ -672,7 +720,7 @@ class AttachSync {
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
-            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n"
+            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
@@ -686,7 +734,7 @@ class AttachSync {
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
-            stats.coronaBound, stats.coronaShifted, stats.coronaFresh, stats.coronaMax,
+            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls),
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible);
@@ -719,7 +767,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v22 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v23 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         if (cfgEarlyHook) InstallEarlyHook();
 
