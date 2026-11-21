@@ -10,6 +10,7 @@
 #include "CTaskSimpleHoldEntity.h"
 #include "CPools.h"
 #include "CRenderer.h"
+#include "CCamera.h"
 #include "CCoronas.h"
 #include "CRegisteredCorona.h"
 #include <unordered_set>
@@ -62,6 +63,8 @@ class AttachSync {
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
         unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0;
+        unsigned ndN = 0, ndBehind = 0, ndInvisible = 0, dN = 0;
+        double ndCos = 0, ndDist = 0, dCos = 0, dDist = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
@@ -85,6 +88,8 @@ class AttachSync {
     static inline int rootMissing = 0;
     static inline std::unordered_map<CPhysical*, Basis> prevObjs, curObjs;   // per-root matrices for the "object is still" test
     static inline std::unordered_map<CPed*, Basis> fixedPeds;                // final matrix we set this frame (reapplied on later render passes)
+    struct VisInfo { float cosA = 1.0f, dist = 0.0f; bool vis = true; };
+    static inline std::unordered_map<CPed*, VisInfo> visPrev, visCur;       // camera-relative data of held peds at visibility time
     static inline std::unordered_map<CPed*, CVector> heldOffsets;            // held ped position relative to the player, from the last final frame
     static inline std::unordered_set<CPed*> heldNow, heldLast, renderedNow, renderedLast;
     static inline bool haveLearnedLog = false;
@@ -531,6 +536,8 @@ class AttachSync {
     // at roughly the right place. The exact pose is still rebuilt at render time.
     static void EarlyPlaceHeld() {
         stats.hookCalls++;
+        visPrev.swap(visCur);
+        visCur.clear();
         if (!cfgGrabbedPed || !cfgEarlyHook || heldOffsets.empty()) return;
         CPlayerPed* pl = FindPlayerPed(-1);
         auto* pool = CPools::ms_pPedPool;
@@ -546,6 +553,15 @@ class AttachSync {
             // frame behind). At very high speed that sector is already out of view, so the ped is never even
             // considered. Re-register it at the corrected position.
             if (cfgEarlySector) p->RemoveAndAdd();
+            {
+                const CMatrix& cm = TheCamera.m_mCameraMatrix;
+                const CVector d = p->GetPosition() - cm.pos;
+                VisInfo vi;
+                vi.dist = Mag(d);
+                vi.cosA = vi.dist > 0.001f ? Dot(d, cm.up) / vi.dist : 1.0f;
+                vi.vis = p->m_bIsVisible != 0;
+                visCur[p] = vi;
+            }
             stats.pedEarly++;
         }
     }
@@ -582,7 +598,17 @@ class AttachSync {
         renderedLast.swap(renderedNow);
         renderedNow.clear();
         for (CPed* p : heldLast) {
-            if (renderedLast.count(p)) stats.heldRendered++; else stats.heldCulled++;
+            auto vit = visPrev.find(p);
+            const bool wasRendered = renderedLast.count(p) != 0;
+            if (wasRendered) stats.heldRendered++; else stats.heldCulled++;
+            if (vit != visPrev.end()) {
+                if (wasRendered) { stats.dN++; stats.dCos += vit->second.cosA; stats.dDist += vit->second.dist; }
+                else {
+                    stats.ndN++; stats.ndCos += vit->second.cosA; stats.ndDist += vit->second.dist;
+                    if (vit->second.cosA < 0.0f) stats.ndBehind++;
+                    if (!vit->second.vis) stats.ndInvisible++;
+                }
+            }
         }
 
         CPlayerPed* p = FindPlayerPed(-1);
@@ -640,6 +666,7 @@ class AttachSync {
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
             "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u, shifted %u, re-registered %u | max shift %.3f\n"
+            "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
@@ -653,6 +680,8 @@ class AttachSync {
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
             stats.coronaBound, stats.coronaShifted, stats.coronaFresh, stats.coronaMax,
+            stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
+            stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size());
         if (CRegisteredCorona* ca = CCoronas::aCoronas) {          // snapshot of live coronas, to see what the scripts actually register
             CPlayerPed* pl = FindPlayerPed(-1);
@@ -683,7 +712,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v20 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v21 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         if (cfgEarlyHook) InstallEarlyHook();
 
@@ -694,7 +723,7 @@ public:
         Events::drawingEvent        += [] { OnDraw(); };
         Events::shutdownRwEvent     += [] {
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
-            fixedPeds.clear(); prevObjs.clear(); curObjs.clear(); heldOffsets.clear();
+            fixedPeds.clear(); prevObjs.clear(); curObjs.clear(); heldOffsets.clear(); visPrev.clear(); visCur.clear();
             cands.clear(); bindings.clear(); prevBasis.clear(); curBasis.clear(); prevLocal.clear(); nextLocal.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
