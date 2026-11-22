@@ -25,6 +25,57 @@
 
 using namespace plugin;
 
+// Captures every call to CCoronas::RegisterCorona (0x6FC580) made by the game and by scripts (opcodes 024F / 04D5),
+// without reading the corona array. That array can be moved by limit adjusters, which is why reading it found nothing.
+// A captured registration can be replayed later with a corrected position: same id, so the game updates the same corona.
+namespace cr {
+    struct Rec { unsigned a[24]; float x, y, z; };      // 24 stack dwords (the function takes 21), plus the position value
+    static std::vector<Rec> recs;
+    static bool recording = false, hooked = false;
+
+    static void __cdecl Record(const unsigned* args) {
+        if (!recording || recs.size() >= 1024) return;
+        if (args[1] != 0) return;                       // attached to an entity: the game moves it itself
+        const float* p = reinterpret_cast<const float*>(args[6]);
+        if (!p || IsBadReadPtr(p, 12)) return;
+        Rec r;
+        memcpy(r.a, args, sizeof(r.a));
+        r.x = p[0]; r.y = p[1]; r.z = p[2];
+        recs.push_back(r);
+    }
+
+    // Replaces each call to RegisterCorona: records the arguments, then continues into the original with the stack untouched.
+    __declspec(naked) static void Thunk() {
+        __asm {
+            pushad
+            pushfd
+            lea eax, [esp + 40]
+            push eax
+            call Record
+            add esp, 4
+            popfd
+            popad
+            mov eax, 0x6FC580
+            jmp eax
+        }
+    }
+
+    // Calls the original RegisterCorona with a copy of recorded arguments (cdecl, caller cleans up).
+    static void Replay(const unsigned* a) {
+        __asm {
+            mov esi, a
+            mov ecx, 24
+        again:
+            push dword ptr [esi + ecx * 4 - 4]
+            dec ecx
+            jnz again
+            mov eax, 0x6FC580
+            call eax
+            add esp, 96
+        }
+    }
+}
+
 class AttachSync {
     static constexpr int   kMaxDepth      = 8;
     static constexpr int   kMaxCoronas    = 64;
@@ -44,9 +95,9 @@ class AttachSync {
     static constexpr float kReapplyDot    = 0.99999f;
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
-    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1;
+    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1, cfgCoronaHook = 1;
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
-    static inline float cfgCoronaRadius = 6.0f, cfgBlindRadius = 3.0f;
+    static inline float cfgCoronaRadius = 6.0f, cfgBlindRadius = 12.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
     static inline char  iniPath[MAX_PATH] = {};
 
@@ -62,7 +113,7 @@ class AttachSync {
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
-        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0;
+        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0, coronaRecSum = 0, coronaReplayed = 0;
         unsigned ndN = 0, ndBehind = 0, ndInvisible = 0, dN = 0;
         double ndCos = 0, ndDist = 0, dCos = 0, dDist = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
@@ -129,11 +180,12 @@ class AttachSync {
         cfgEarlySector = GetPrivateProfileIntA("AttachSync", "EarlySectorRefresh", 1, iniPath);
         cfgForceVisible = GetPrivateProfileIntA("AttachSync", "ForceHeldVisible", 1, iniPath);
         cfgCoronaBlind = GetPrivateProfileIntA("AttachSync", "CoronaBlind", 1, iniPath);
+        cfgCoronaHook  = GetPrivateProfileIntA("AttachSync", "CoronaHook", 1, iniPath);
         char buf[96] = {};
         GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
         float r = (float)atof(buf);
         if (r > 0.5f && r < 50.0f) cfgCoronaRadius = r;
-        GetPrivateProfileStringA("AttachSync", "CoronaBlindRadius", "3.0", buf, sizeof(buf), iniPath);
+        GetPrivateProfileStringA("AttachSync", "CoronaBlindRadius", "12.0", buf, sizeof(buf), iniPath);
         r = (float)atof(buf);
         if (r > 0.2f && r < 50.0f) cfgBlindRadius = r;
         GetPrivateProfileStringA("AttachSync", "PedOffset", "0.0 -0.2 -0.15", buf, sizeof(buf), iniPath);
@@ -635,6 +687,7 @@ class AttachSync {
     }
 
     static void __cdecl ConstructRenderListHook() {
+        cr::recording = false;        // the script / game-update registrations of this frame are complete
         SnapshotCoronas();
         EarlyPlaceHeld();
         CRenderer::ConstructRenderList();
@@ -652,6 +705,83 @@ class AttachSync {
         plugin::patch::RedirectCall(where, ConstructRenderListHook);
         Log("early hook installed at 0x%X\n", where);
         return true;
+    }
+
+    // Finds every direct call to CCoronas::RegisterCorona in the game's code sections and routes it through cr::Thunk.
+    static bool InstallCoronaHook() {
+        const unsigned target = 0x6FC580;
+        HMODULE exe = GetModuleHandleA(nullptr);
+        const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe);
+        const IMAGE_NT_HEADERS* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(exe) + dos->e_lfanew);
+        const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        std::vector<unsigned> sites;
+        for (unsigned si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+            if (!(sec[si].Characteristics & IMAGE_SCN_CNT_CODE)) continue;
+            const unsigned start = (unsigned)exe + sec[si].VirtualAddress;
+            const unsigned size = sec[si].Misc.VirtualSize;
+            for (unsigned a = start; a + 5 <= start + size; ++a) {
+                if (*(const unsigned char*)a != 0xE8) continue;
+                const int rel = *(const int*)(a + 1);
+                if ((unsigned)(a + 5 + rel) == target) sites.push_back(a);
+            }
+        }
+        if (sites.empty() || sites.size() > 400) { Log("corona hook NOT installed: %u call sites found\n", (unsigned)sites.size()); return false; }
+        for (unsigned a : sites) plugin::patch::RedirectCall(a, cr::Thunk);
+        Log("corona hook installed on %u call sites\n", (unsigned)sites.size());
+        cr::hooked = true;
+        return true;
+    }
+
+    // Render time: every registration made by scripts this frame is replayed at the position it should have had.
+    static void ReplayRecordedCoronas() {
+        if (cr::recs.empty()) return;
+        stats.coronaRecSum += (unsigned)cr::recs.size();
+        if (!cfgCoronas || !cfgCoronaBlind || cands.empty()) return;
+
+        CPlayerPed* plr = FindPlayerPed(-1);
+        std::unordered_set<CPhysical*> live;
+        bool needLive = false;
+        for (const Cand& cd : cands) if (!cd.player) { needLive = true; break; }
+        if (needLive)
+            if (auto* pool = CPools::ms_pObjectPool)
+                for (int i = 0; i < pool->m_nSize; ++i) { CObject* o = pool->GetAt(i); if (o) live.insert(o); }
+
+        struct Cur { Basis now; bool ok = false; };
+        std::vector<Cur> curs(cands.size());
+        for (size_t k = 0; k < cands.size(); ++k) {
+            CPhysical* e = cands[k].player ? (CPhysical*)plr : cands[k].e;
+            if (!e || (!cands[k].player && !live.count(e))) continue;
+            if (!Capture(e, curs[k].now)) continue;
+            const Basis& s0 = cands[k].s; const Basis& n0 = curs[k].now;
+            // only candidates that the engine moved after the script read them need a correction
+            curs[k].ok = Mag(n0.p - s0.p) >= 0.02f || Dot(n0.u, s0.u) < 0.99999f || Dot(n0.r, s0.r) < 0.99999f;
+        }
+
+        const std::vector<cr::Rec> recs = cr::recs;       // a replay must not touch the list it is walking
+        for (const cr::Rec& r : recs) {
+            const CVector pos(r.x, r.y, r.z);
+            int best = -1; float bestD = cfgBlindRadius;
+            for (size_t k = 0; k < cands.size(); ++k) {
+                if (!curs[k].ok) continue;
+                const float d = Mag(pos - cands[k].s.p);
+                if (d < bestD) { bestD = d; best = (int)k; }
+            }
+            if (best < 0) continue;
+            const Basis& s0 = cands[best].s; const Basis& n0 = curs[best].now;
+            const CVector local = ToLocal(s0, pos - s0.p);
+            const CVector off = FromLocal(n0, local);
+            CVector np(n0.p.x + off.x, n0.p.y + off.y, n0.p.z + off.z);
+            if (Mag(np - pos) > kMaxStep) continue;
+            unsigned a[24];
+            memcpy(a, r.a, sizeof(a));
+            a[6] = (unsigned)&np;
+            cr::Replay(a);
+            stats.coronaReplayed++;
+            stats.coronaBlind++;
+            stats.coronaShifted++;
+            const float d = Mag(np - pos);
+            if (d > stats.coronaMax) stats.coronaMax = d;
+        }
     }
 
     static void OnFirstRender() {
@@ -695,8 +825,14 @@ class AttachSync {
         AgeTracks();
         heldLast = heldNow;
 
-        BindCoronas();     // render time: every registration of this frame exists now
-        ApplyCoronas();
+        if (cr::hooked) {
+            ReplayRecordedCoronas();
+            cr::recs.clear();
+            cr::recording = true;      // next frame's script / update registrations are captured from here until the pre-visibility hook
+        } else {
+            BindCoronas();     // render time: every registration of this frame exists now
+            ApplyCoronas();
+        }
     }
 
     // Per-entity render hooks. The frame-level fix runs on the first render event; this re-checks each grabbed
@@ -733,7 +869,7 @@ class AttachSync {
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
-            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f)\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4)\n"
+            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4)\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
@@ -747,7 +883,7 @@ class AttachSync {
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
-            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), heatObjs, stats.candMax,
+            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, heatObjs, stats.candMax,
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible);
@@ -780,9 +916,10 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v24 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v25 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
-        if (cfgEarlyHook) InstallEarlyHook();
+        const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
+        if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
 
         Events::processScriptsEvent += [] { OnScripts(); };
         Events::objectRenderEvent   += [](CObject*)  { OnFirstRender(); };
