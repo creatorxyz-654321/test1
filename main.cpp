@@ -815,7 +815,7 @@ class AttachSync {
                 if (first) corAge[id]++;
                 const int age = corAge[id];
                 float bestM = 1e9f; int match = -1;
-                float bestD = cfgBlindRadius; int near = -1;
+                float bestD = cfgBlindRadius; int nearIdx = -1;
                 for (size_t k = 0; k < cands.size(); ++k) {
                     if (!valid[k]) continue;
                     const float d = Mag(pos - cands[k].s.p);
@@ -828,10 +828,10 @@ class AttachSync {
                         const float m = Mag(local);
                         if (m < bestM) { bestM = m; match = (int)k; }
                     }
-                    if (d < bestD) { bestD = d; near = (int)k; }
+                    if (d < bestD) { bestD = d; nearIdx = (int)k; }
                 }
                 if (match >= 0) { corBound[id] = cands[match].key; use = match; bound = true; }
-                else if (age <= 3) use = near;                 // brand-new id: follow the nearest candidate until it can be bound
+                else if (age <= 3) use = nearIdx;                 // brand-new id: follow the nearest candidate until it can be bound
             }
             if (use < 0) { stats.coronaFresh++; continue; }    // not built from any candidate (a world corona): leave it alone
 
