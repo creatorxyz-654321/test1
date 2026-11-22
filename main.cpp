@@ -113,7 +113,7 @@ class AttachSync {
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
-        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0, coronaRecSum = 0, coronaReplayed = 0, objChains = 0;
+        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0, coronaRecSum = 0, coronaReplayed = 0, objChains = 0, chainCalls = 0, chainSkipLoop = 0, chainSkipVeh = 0, chainSkipPed = 0, chainNoRw = 0;
         unsigned ndN = 0, ndBehind = 0, ndInvisible = 0, dN = 0;
         double ndCos = 0, ndDist = 0, dCos = 0, dDist = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
@@ -294,9 +294,10 @@ class AttachSync {
 
     // Attached objects (script-built rigs such as EX -> EX2 -> H/M) are positioned by the engine one link at a time in
     // pool order. A child processed before its parent keeps last frame's pose, so by render time it can be a frame or
-    // two behind the root. Re-run the attachment from the root down, exactly as for vehicles. Chains rooted at a ped
-    // (held objects) or a vehicle are left alone.
+    // two behind the root. Re-run the attachment from the root down, exactly as for vehicles. Chains rooted at another ped
+    // (held objects) or at a vehicle are left alone; one rooted at the player is resynced.
     static void ResyncObjectChain(CObject* o) {
+        stats.chainCalls++;
         CPhysical* chain[kMaxDepth];
         int n = 0;
         for (CPhysical* cur = o; cur && n < kMaxDepth; ) {
@@ -306,17 +307,18 @@ class AttachSync {
             cur = parent;
         }
         CPhysical* top = chain[n - 1];
-        if (top->m_pAttachedTo) return;                          // loop or chain too deep
-        if (top->m_nType == ENTITY_TYPE_VEHICLE) return;
-        if (top->m_nType == ENTITY_TYPE_PED && top != (CPhysical*)FindPlayerPed(-1)) return;   // the player's own rig is fine
+        if (top->m_pAttachedTo) { stats.chainSkipLoop++; return; }                       // loop or chain too deep
+        if (top->m_nType == ENTITY_TYPE_VEHICLE) { stats.chainSkipVeh++; return; }
+        if (top->m_nType == ENTITY_TYPE_PED && top != (CPhysical*)FindPlayerPed(-1)) { stats.chainSkipPed++; return; }
         for (int i = n - 1; i >= 0; --i) {
             CPhysical* c = chain[i];
-            if (!c->m_pAttachedTo || !c->m_pRwObject) continue;
+            if (!c->m_pAttachedTo || !c->m_matrix) continue;
             if (c->m_nType != ENTITY_TYPE_OBJECT) continue;
             if (!done.insert(c).second) continue;
             c->PositionAttachedEntity();
-            c->UpdateRwMatrix();
-            c->UpdateRwFrame();
+            // Helper objects such as model 3106 may have no render object at all: the matrix is all that matters for them.
+            if (c->m_pRwObject) { c->UpdateRwMatrix(); c->UpdateRwFrame(); }
+            else stats.chainNoRw++;
             stats.objChains++;
         }
     }
@@ -948,7 +950,7 @@ class AttachSync {
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
-            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4) | attached-object chains resynced %u\n"
+            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4) | attached-object chains resynced %u (calls %u; skipped: loop %u, vehicle-root %u, ped-root %u; without render object %u)\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
@@ -962,7 +964,7 @@ class AttachSync {
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
-            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, heatObjs, stats.candMax, stats.objChains,
+            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, heatObjs, stats.candMax, stats.objChains, stats.chainCalls, stats.chainSkipLoop, stats.chainSkipVeh, stats.chainSkipPed, stats.chainNoRw,
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible);
@@ -995,7 +997,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v27 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v28 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
