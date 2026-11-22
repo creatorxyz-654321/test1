@@ -307,7 +307,8 @@ class AttachSync {
         }
         CPhysical* top = chain[n - 1];
         if (top->m_pAttachedTo) return;                          // loop or chain too deep
-        if (top->m_nType == ENTITY_TYPE_PED || top->m_nType == ENTITY_TYPE_VEHICLE) return;
+        if (top->m_nType == ENTITY_TYPE_VEHICLE) return;
+        if (top->m_nType == ENTITY_TYPE_PED && top != (CPhysical*)FindPlayerPed(-1)) return;   // the player's own rig is fine
         for (int i = n - 1; i >= 0; --i) {
             CPhysical* c = chain[i];
             if (!c->m_pAttachedTo || !c->m_pRwObject) continue;
@@ -762,6 +763,14 @@ class AttachSync {
     }
 
     // Render time: every registration made by scripts this frame is replayed at the position it should have had.
+    // Each corona id (one per call site in the script) is bound to the object it was built from: the candidate in whose
+    // script-time frame the corona keeps the same local offset from one frame to the next. A bound corona always follows
+    // that one object, so a beam built from many coronas moves as one rigid piece instead of being split between
+    // different candidates.
+    static inline std::unordered_map<unsigned long long, CVector> corPrev, corCur;   // (id, candidate) -> local offset
+    static inline std::unordered_map<unsigned, unsigned> corBound;                   // corona id -> candidate key
+    static inline std::unordered_map<unsigned, int> corAge;                          // corona id -> frames without a binding
+
     static void ReplayRecordedCoronas() {
         if (cr::recs.empty()) return;
         stats.coronaRecSum += (unsigned)cr::recs.size();
@@ -775,42 +784,76 @@ class AttachSync {
             if (auto* pool = CPools::ms_pObjectPool)
                 for (int i = 0; i < pool->m_nSize; ++i) { CObject* o = pool->GetAt(i); if (o) live.insert(o); }
 
-        struct Cur { Basis now; bool ok = false; };
-        std::vector<Cur> curs(cands.size());
+        std::vector<Basis> now(cands.size());
+        std::vector<char> valid(cands.size(), 0);
+        std::unordered_map<unsigned, size_t> byKey;
         for (size_t k = 0; k < cands.size(); ++k) {
             CPhysical* e = cands[k].player ? (CPhysical*)plr : cands[k].e;
             if (!e || (!cands[k].player && !live.count(e))) continue;
-            if (!Capture(e, curs[k].now)) continue;
-            const Basis& s0 = cands[k].s; const Basis& n0 = curs[k].now;
-            // only candidates that the engine moved after the script read them need a correction
-            curs[k].ok = Mag(n0.p - s0.p) >= 0.02f || Dot(n0.u, s0.u) < 0.99999f || Dot(n0.r, s0.r) < 0.99999f;
+            if (!Capture(e, now[k])) continue;
+            valid[k] = 1;
+            byKey[cands[k].key] = k;
         }
 
+        corCur.clear();
+        std::unordered_set<unsigned> seen;
         const std::vector<cr::Rec> recs = cr::recs;       // a replay must not touch the list it is walking
         for (const cr::Rec& r : recs) {
+            const unsigned id = r.a[0];
             const CVector pos(r.x, r.y, r.z);
-            int best = -1; float bestD = cfgBlindRadius;
-            for (size_t k = 0; k < cands.size(); ++k) {
-                if (!curs[k].ok) continue;
-                const float d = Mag(pos - cands[k].s.p);
-                if (d < bestD) { bestD = d; best = (int)k; }
+            int use = -1;
+            bool bound = false;
+
+            auto bi = corBound.find(id);
+            if (bi != corBound.end()) {
+                auto ki = byKey.find(bi->second);
+                if (ki != byKey.end()) { use = (int)ki->second; bound = true; }
+                else corBound.erase(bi);
             }
-            if (best < 0) continue;
-            const Basis& s0 = cands[best].s; const Basis& n0 = curs[best].now;
+            if (use < 0) {
+                const bool first = seen.insert(id).second;
+                if (first) corAge[id]++;
+                const int age = corAge[id];
+                float bestM = 1e9f; int match = -1;
+                float bestD = cfgBlindRadius; int near = -1;
+                for (size_t k = 0; k < cands.size(); ++k) {
+                    if (!valid[k]) continue;
+                    const float d = Mag(pos - cands[k].s.p);
+                    if (d > cfgBlindRadius) continue;
+                    const CVector local = ToLocal(cands[k].s, pos - cands[k].s.p);
+                    const unsigned long long key = ((unsigned long long)id << 32) | cands[k].key;
+                    corCur[key] = local;
+                    auto it = corPrev.find(key);
+                    if (it != corPrev.end() && Mag(local - it->second) < 0.03f) {
+                        const float m = Mag(local);
+                        if (m < bestM) { bestM = m; match = (int)k; }
+                    }
+                    if (d < bestD) { bestD = d; near = (int)k; }
+                }
+                if (match >= 0) { corBound[id] = cands[match].key; use = match; bound = true; }
+                else if (age <= 3) use = near;                 // brand-new id: follow the nearest candidate until it can be bound
+            }
+            if (use < 0) { stats.coronaFresh++; continue; }    // not built from any candidate (a world corona): leave it alone
+
+            const Basis& s0 = cands[use].s;
+            const Basis& n0 = now[use];
             const CVector local = ToLocal(s0, pos - s0.p);
             const CVector off = FromLocal(n0, local);
             CVector np(n0.p.x + off.x, n0.p.y + off.y, n0.p.z + off.z);
-            if (Mag(np - pos) > kMaxStep) continue;
+            const float d = Mag(np - pos);
+            if (d > kMaxStep) continue;
             unsigned a[24];
             memcpy(a, r.a, sizeof(a));
             a[6] = (unsigned)&np;
             cr::Replay(a);
             stats.coronaReplayed++;
-            stats.coronaBlind++;
             stats.coronaShifted++;
-            const float d = Mag(np - pos);
+            if (bound) stats.coronaBound++; else stats.coronaBlind++;
             if (d > stats.coronaMax) stats.coronaMax = d;
         }
+        corPrev.swap(corCur);
+        if (corBound.size() > 4096) corBound.clear();
+        if (corAge.size() > 4096) corAge.clear();
     }
 
     static void OnFirstRender() {
@@ -952,7 +995,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v26 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v27 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
