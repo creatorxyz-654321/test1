@@ -93,9 +93,10 @@ class AttachSync {
     static constexpr float kLocalTol      = 0.05f;     // a corona is "bound" if its local offset stays this constant
     static constexpr float kReapplyPos    = 0.0005f;   // render-time check: matrix drifted from what we set this frame
     static constexpr float kReapplyDot    = 0.99999f;
+    static constexpr float kTrackTol      = 0.30f;     // relative-pose change accepted as a real adjustment (not lag)
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
-    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1, cfgCoronaHook = 1, cfgObjChain = 1;
+    static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1, cfgCoronaHook = 1, cfgObjChain = 1, cfgObjKeepRot = 1, cfgPedTrack = 1;
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
     static inline float cfgCoronaRadius = 6.0f, cfgBlindRadius = 12.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
@@ -103,7 +104,7 @@ class AttachSync {
 
     struct Basis { CVector r, u, a, p; };
     struct Pose  { bool valid = false; CVector pos, r, u, a; };
-    struct Track { CPhysical* parent = nullptr; Pose cand, learned; int stable = 0; int missing = 0; };
+    struct Track { CPhysical* parent = nullptr; Pose cand, learned, rel; int stable = 0; int missing = 0; };
     struct Cand  { CPhysical* e = nullptr; bool player = false; unsigned key = 0; Basis s; };
     struct Binding { int idx = 0; unsigned ckey = 0; CVector scriptPos, local; CPhysical* e = nullptr; bool player = false; };
 
@@ -113,7 +114,7 @@ class AttachSync {
         unsigned pedNoPose = 0, pedCalmSkip = 0, rootFromCache = 0;
         unsigned heldRendered = 0, heldCulled = 0;
         unsigned pedMultiPass = 0, pedReapplied = 0, rootResynced = 0, pedEarly = 0;
-        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0, coronaRecSum = 0, coronaReplayed = 0, objChains = 0, chainCalls = 0, chainSkipLoop = 0, chainSkipVeh = 0, chainSkipPed = 0, chainNoRw = 0;
+        unsigned coronaDrawSum = 0, drawN = 0, hookCalls = 0, pedForcedVisible = 0, coronaBlind = 0, coronaSnapSum = 0, coronaSnapIdSum = 0, candMax = 0, coronaRecSum = 0, coronaReplayed = 0, objChains = 0, chainCalls = 0, chainSkipLoop = 0, chainSkipVeh = 0, chainSkipPed = 0, chainNoRw = 0, pedTrackNow = 0, pedTrackPrev = 0, pedTrackRej = 0;
         unsigned ndN = 0, ndBehind = 0, ndInvisible = 0, dN = 0;
         double ndCos = 0, ndDist = 0, dCos = 0, dDist = 0;
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
@@ -182,6 +183,8 @@ class AttachSync {
         cfgCoronaBlind = GetPrivateProfileIntA("AttachSync", "CoronaBlind", 1, iniPath);
         cfgCoronaHook  = GetPrivateProfileIntA("AttachSync", "CoronaHook", 1, iniPath);
         cfgObjChain    = GetPrivateProfileIntA("AttachSync", "ObjectChainResync", 1, iniPath);
+        cfgObjKeepRot  = GetPrivateProfileIntA("AttachSync", "ObjectKeepOrientation", 1, iniPath);
+        cfgPedTrack    = GetPrivateProfileIntA("AttachSync", "PedTrackRelative", 1, iniPath);
         char buf[96] = {};
         GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
         float r = (float)atof(buf);
@@ -315,7 +318,22 @@ class AttachSync {
             if (!c->m_pAttachedTo || !c->m_matrix) continue;
             if (c->m_nType != ENTITY_TYPE_OBJECT) continue;
             if (!done.insert(c).second) continue;
+            Basis oldB{}, parB{};
+            const bool haveOld = Capture(c, oldB) && Capture(c->m_pAttachedTo, parB);
             c->PositionAttachedEntity();
+            if (cfgObjKeepRot && haveOld) {
+                // The engine's call also rewrites the orientation from the parent, which throws away an orientation a
+                // script set on purpose (aiming) and moves offsets with the wrong frame. Keep what the object had and
+                // fix only the lag: the child's offset from its parent is constant in the child's own frame, so it is
+                // measured from the engine result and re-applied around the parent's final position.
+                Basis engB{};
+                if (Capture(c, engB)) {
+                    const CVector keep = ToLocal(engB, parB.p - engB.p);
+                    const CVector off = FromLocal(oldB, keep);
+                    c->m_matrix->right = oldB.r; c->m_matrix->up = oldB.u; c->m_matrix->at = oldB.a;
+                    c->m_matrix->pos = CVector(parB.p.x - off.x, parB.p.y - off.y, parB.p.z - off.z);
+                }
+            }
             // Helper objects such as model 3106 may have no render object at all: the matrix is all that matters for them.
             if (c->m_pRwObject) { c->UpdateRwMatrix(); c->UpdateRwFrame(); }
             else stats.chainNoRw++;
@@ -360,6 +378,28 @@ class AttachSync {
                Dot(a.r, b.r) > kStableDot && Dot(a.u, b.u) > kStableDot && Dot(a.a, b.a) > kStableDot;
     }
 
+    static CVector Cross(const CVector& a, const CVector& b) {
+        return CVector(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+    }
+    static CVector Norm(const CVector& v) {
+        const float m = Mag(v);
+        return m > 1e-6f ? CVector(v.x / m, v.y / m, v.z / m) : v;
+    }
+    static float PoseDev(const Pose& a, const Pose& b) {
+        return Mag(a.pos - b.pos) + (1.0f - Dot(a.r, b.r)) + (1.0f - Dot(a.u, b.u)) + (1.0f - Dot(a.a, b.a));
+    }
+    static Pose BlendPose(const Pose& a, const Pose& b, float w) {
+        Pose r;
+        r.valid = true;
+        r.pos = CVector(a.pos.x + (b.pos.x - a.pos.x) * w, a.pos.y + (b.pos.y - a.pos.y) * w, a.pos.z + (b.pos.z - a.pos.z) * w);
+        const CVector rr = Norm(CVector(a.r.x + (b.r.x - a.r.x) * w, a.r.y + (b.r.y - a.r.y) * w, a.r.z + (b.r.z - a.r.z) * w));
+        CVector uu(a.u.x + (b.u.x - a.u.x) * w, a.u.y + (b.u.y - a.u.y) * w, a.u.z + (b.u.z - a.u.z) * w);
+        const float d = Dot(uu, rr);
+        uu = Norm(CVector(uu.x - rr.x * d, uu.y - rr.y * d, uu.z - rr.z * d));
+        r.r = rr; r.u = uu; r.a = Cross(rr, uu);
+        return r;
+    }
+
     static void AgeTracks() {
         for (auto it = tracks.begin(); it != tracks.end(); ) {
             if (heldNow.count(it->first)) { ++it; continue; }
@@ -382,7 +422,7 @@ class AttachSync {
         else if (cachedRoot && (++rootMissing > kRootGrace || !IsLiveObject(cachedRoot))) { cachedRoot = nullptr; rootMissing = 0; }
 
         CPhysical* player = FindPlayerPed(-1);
-        struct RootInfo { Basis b; bool calm = false; };
+        struct RootInfo { Basis b, prev; bool calm = false, hasPrev = false; };
         std::unordered_map<CPhysical*, RootInfo> roots;
         curObjs.clear();
 
@@ -405,6 +445,7 @@ class AttachSync {
                 RootInfo ri;
                 if (!Capture(root, ri.b)) continue;
                 auto pv = prevObjs.find(root);
+                if (pv != prevObjs.end()) { ri.prev = pv->second; ri.hasPrev = true; }
                 ri.calm = pv != prevObjs.end() &&
                           Mag(ri.b.p - pv->second.p) < kCalmPos &&
                           Dot(ri.b.r, pv->second.r) > kCalmDot && Dot(ri.b.u, pv->second.u) > kCalmDot && Dot(ri.b.a, pv->second.a) > kCalmDot;
@@ -436,6 +477,7 @@ class AttachSync {
             const bool nearCfg = Mag(m.pos - cfgPedOff) < kCfgTol;
             if ((objCalm && t.stable >= kStableFrames && Mag(m.pos) < kMaxOffset) || (nearCfg && t.stable >= 2)) {
                 t.learned = m;
+                t.rel = m;
                 globalPose = m;
                 stats.pedLearned++;
                 learnedLog = m.pos; haveLearnedLog = true;
@@ -443,13 +485,28 @@ class AttachSync {
             }
 
             if (objCalm) {                       // engine placement is exact while the object is still
+                if (cfgPedTrack) t.rel = m;
                 stats.pedCalmSkip++;
                 stats.pedPlayerPost += dPlayerPre;
                 stats.pedObjPost += dObj;
                 continue;
             }
 
-            const Pose* use = t.learned.valid ? &t.learned : ((cfgGlobalPose && globalPose.valid) ? &globalPose : nullptr);
+            // Track the pose relative to the object through slow changes (the grab mod moving the ped, a foot touching the
+            // ground). The engine's pose is either relative to the current object pose or, when the ped was updated
+            // before the object, to last frame's. Take whichever fits the tracked pose, accept it only if the change is
+            // small, and rebuild from the tracked pose instead of a frozen one.
+            if (cfgPedTrack && t.rel.valid && rit->second.hasPrev) {
+                const Pose mB = Measure(rit->second.prev, pb);
+                const float devA = PoseDev(m, t.rel), devB = PoseDev(mB, t.rel);
+                const bool useB = devB < devA;
+                if ((useB ? devB : devA) < kTrackTol) {
+                    t.rel = BlendPose(t.rel, useB ? mB : m, 0.35f);
+                    if (useB) stats.pedTrackPrev++; else stats.pedTrackNow++;
+                } else stats.pedTrackRej++;
+            }
+            const Pose* use = (cfgPedTrack && t.rel.valid) ? &t.rel
+                : (t.learned.valid ? &t.learned : ((cfgGlobalPose && globalPose.valid) ? &globalPose : nullptr));
             bool assumed = false;
             if (!use && cfgPedAligned) {         // nothing learned: configured offset, ped axes aligned with the object's
                 assumedPose.valid = true;
@@ -952,7 +1009,7 @@ class AttachSync {
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
             "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4) | attached-object chains resynced %u (calls %u; skipped: loop %u, vehicle-root %u, ped-root %u; without render object %u)\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
-            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u\n",
+            "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u | ped-track now %u prev %u rejected %u\n",
             f, cfgGrabbedPed, cfgOccupants, cfgCoronas, cfgRootResync, avg(stats.stepSum, stats.nStep),
             stats.vehChains, stats.vehMoved, stats.vehMax, stats.occupants,
             stats.heldFrames, stats.pedSeen, stats.pedRebuilt, stats.pedGlobal, stats.pedAssumed, stats.pedReverted, stats.pedLearned,
@@ -967,7 +1024,7 @@ class AttachSync {
             stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, heatObjs, stats.candMax, stats.objChains, stats.chainCalls, stats.chainSkipLoop, stats.chainSkipVeh, stats.chainSkipPed, stats.chainNoRw,
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
-            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible);
+            stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible, stats.pedTrackNow, stats.pedTrackPrev, stats.pedTrackRej);
         if (CRegisteredCorona* ca = CCoronas::aCoronas) {          // snapshot of live coronas, to see what the scripts actually register
             CPlayerPed* pl = FindPlayerPed(-1);
             int shown = 0;
@@ -997,7 +1054,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v28 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v29 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
