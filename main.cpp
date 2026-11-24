@@ -32,9 +32,12 @@ namespace cr {
     struct Rec { unsigned a[24]; float x, y, z; };      // 24 stack dwords (the function takes 21), plus the position value
     static std::vector<Rec> recs;
     static bool recording = false, hooked = false;
+    static unsigned dropped = 0;                        // registrations that did not fit in the capture list
+    static const size_t kMaxRecs = 16384;
 
     static void __cdecl Record(const unsigned* args) {
-        if (!recording || recs.size() >= 1024) return;
+        if (!recording) return;
+        if (recs.size() >= kMaxRecs) { dropped++; return; }
         if (args[1] != 0) return;                       // attached to an entity: the game moves it itself
         const float* p = reinterpret_cast<const float*>(args[6]);
         if (!p || IsBadReadPtr(p, 12)) return;
@@ -933,7 +936,7 @@ class AttachSync {
 
         corCur.clear();
         std::unordered_set<unsigned> seen;
-        const std::vector<cr::Rec> recs = cr::recs;       // a replay must not touch the list it is walking
+        const std::vector<cr::Rec>& recs = cr::recs;      // recording is off while replaying, so the list is not touched
         for (const cr::Rec& r : recs) {
             const unsigned id = r.a[0];
             const CVector pos(r.x, r.y, r.z);
@@ -980,7 +983,8 @@ class AttachSync {
             if (d > stats.coronaMax) stats.coronaMax = d;
         }
         corPrev.swap(corCur);
-        if (corAge.size() > 4096) corAge.clear();
+        if (corAge.size() > 65536) corAge.clear();
+        if (corBound.size() > 65536) corBound.clear();
     }
 
     // The early placement exists only so the game's visibility scan sees the ped near the player. Once that scan is
@@ -1093,7 +1097,7 @@ class AttachSync {
             "   VEHICLE chains %u moved %u max %.3f occupants %u\n"
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
-            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4) | attached-object chains resynced %u (calls %u; skipped: loop %u, vehicle-root %u, ped-root %u; without render object %u)\n"
+            "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u, dropped %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4) | attached-object chains resynced %u (calls %u; skipped: loop %u, vehicle-root %u, ped-root %u; without render object %u)\n"
             "   RIG follow-player corrections %u (avg %.3f, max %.3f)\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u | ped-track now %u prev %u rejected %u\n",
@@ -1108,7 +1112,7 @@ class AttachSync {
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
-            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, heatObjs, stats.candMax, stats.objChains, stats.chainCalls, stats.chainSkipLoop, stats.chainSkipVeh, stats.chainSkipPed, stats.chainNoRw, stats.rigN, avg(stats.rigDeltaSum, stats.rigN), stats.rigDeltaMax,
+            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, cr::dropped, heatObjs, stats.candMax, stats.objChains, stats.chainCalls, stats.chainSkipLoop, stats.chainSkipVeh, stats.chainSkipPed, stats.chainNoRw, stats.rigN, avg(stats.rigDeltaSum, stats.rigN), stats.rigDeltaMax,
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible, stats.pedTrackNow, stats.pedTrackPrev, stats.pedTrackRej);
@@ -1122,6 +1126,7 @@ class AttachSync {
                     pl ? Mag(ca[i].m_vPosn - pl->GetPosition()) : 0.0f, (int)ca[i].m_bRegisteredThisFrame, (int)ca[i].m_bAttached);
             }
         }
+        cr::dropped = 0;
         stats = Stats();
     }
 
@@ -1141,7 +1146,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v30 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v31 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
