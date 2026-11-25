@@ -948,7 +948,7 @@ class AttachSync {
             for (size_t k = 0; k < cands.size(); ++k) {
                 if (!valid[k]) continue;
                 const float d = Mag(pos - cands[k].s.p);
-                if (d > cfgBlindRadius) continue;
+                if (cands.size() > 32 && d > cfgBlindRadius) continue;   // binding works at any distance; the radius only limits the many-candidate case
                 const CVector local = ToLocal(cands[k].s, pos - cands[k].s.p);
                 const unsigned long long key = ((unsigned long long)id << 32) | cands[k].key;
                 CorLocal cl;
@@ -984,7 +984,6 @@ class AttachSync {
         }
         corPrev.swap(corCur);
         if (corAge.size() > 65536) corAge.clear();
-        if (corBound.size() > 65536) corBound.clear();
     }
 
     // The early placement exists only so the game's visibility scan sees the ped near the player. Once that scan is
