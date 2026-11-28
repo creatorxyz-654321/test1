@@ -34,6 +34,7 @@ namespace cr {
     static bool recording = false, hooked = false;
     static unsigned dropped = 0;                        // registrations that did not fit in the capture list
     static const size_t kMaxRecs = 16384;
+    static unsigned sample[24]; static bool haveSample = false;
     static float nearClip = 0.0f;                       // overrides the near-clip argument of script coronas (negative = leave as is)
     static int noObstacleCheck = 0;
 
@@ -45,6 +46,7 @@ namespace cr {
         if (!p || IsBadReadPtr(p, 12)) return;
         // Script coronas vanish when the camera comes close because of the near-clip argument (index 16: float nearClip)
         // and, optionally, the obstacle check (index 12). Edit the caller's own argument slots before the original runs.
+        memcpy(sample, args, sizeof(sample)); haveSample = true;      // the script's own values, before any override
         unsigned* wargs = const_cast<unsigned*>(args);
         if (nearClip >= 0.0f) memcpy(&wargs[16], &nearClip, sizeof(float));
         if (noObstacleCheck) wargs[12] = 0;
@@ -107,6 +109,7 @@ class AttachSync {
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
     static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1, cfgCoronaHook = 1, cfgObjChain = 1, cfgObjKeepRot = 1, cfgPedTrack = 1, cfgRigFollow = 1, cfgBoneCands = 1, cfgBoneFollow = 1;
+    static inline float cfgCoronaBias = 0.08f;
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
     static inline float cfgCoronaRadius = 6.0f, cfgBlindRadius = 12.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
@@ -209,7 +212,9 @@ class AttachSync {
         r = (float)atof(buf);
         if (r > 0.2f && r < 50.0f) cfgBlindRadius = r;
         GetPrivateProfileStringA("AttachSync", "CoronaNearClip", "0.0", buf, sizeof(buf), iniPath);
-        cr::nearClip = (float)atof(buf);          // 0.0: never fade a script corona by distance to the camera; negative: keep the script's value
+        cr::nearClip = (float)atof(buf);
+        GetPrivateProfileStringA("AttachSync", "CoronaCameraBias", "0.08", buf, sizeof(buf), iniPath);
+        cfgCoronaBias = (float)atof(buf);          // 0.0: never fade a script corona by distance to the camera; negative: keep the script's value
         GetPrivateProfileStringA("AttachSync", "PedOffset", "0.0 -0.2 -0.15", buf, sizeof(buf), iniPath);
         float x = 0.0f, y = -0.2f, z = -0.15f;
         if (sscanf(buf, "%f %f %f", &x, &y, &z) == 3) cfgPedOff = CVector(x, y, z);
@@ -366,6 +371,9 @@ class AttachSync {
     static inline std::unordered_map<unsigned long long, RootRel> rootPrev, rootCur;
     static inline std::unordered_set<CPhysical*> boneRoots;
 
+    struct RootBind { int bone = 0; RootRel rel; int missing = 0; };
+    static inline std::unordered_map<CPhysical*, RootBind> rootBind;
+
     static void FollowBoneRoots() {
         boneRoots.clear();
         rootCur.clear();
@@ -373,7 +381,7 @@ class AttachSync {
         auto* pool = CPools::ms_pObjectPool;
         bool anyBone = false;
         for (const Cand& cd : cands) if (cd.bone) { anyBone = true; break; }
-        if (!cfgBoneFollow || !pl || !pool || !anyBone) { rootPrev.clear(); return; }
+        if (!cfgBoneFollow || !pl || !pool || !anyBone) { rootPrev.clear(); rootBind.clear(); return; }
         Basis pb{};
         if (!Capture(pl, pb)) { rootPrev.clear(); return; }
         std::unordered_set<CPhysical*> roots;
@@ -388,39 +396,70 @@ class AttachSync {
         for (CPhysical* top : roots) {
             Basis rb{};
             if (!Capture(top, rb)) continue;
+
+            // Relation of this root to every bone as the script left it (against last frame's skeleton).
             int bestK = -1, bestStreak = 0;
             RootRel bestRel;
-            for (size_t k = 0; k < cands.size(); ++k) {
-                if (!cands[k].bone) continue;
-                const Basis& s = cands[k].s;
-                RootRel cur;
-                cur.p = ToLocal(s, rb.p - s.p);
-                cur.r = ToLocal(s, rb.r); cur.u = ToLocal(s, rb.u); cur.a = ToLocal(s, rb.a);
-                const unsigned long long key = ((unsigned long long)(uintptr_t)top << 32) | (unsigned)cands[k].bone;
-                auto it = rootPrev.find(key);
-                if (it != rootPrev.end() && Mag(cur.p - it->second.p) < 0.01f &&
-                    Dot(cur.r, it->second.r) > 0.9999f && Dot(cur.u, it->second.u) > 0.9999f)
-                    cur.streak = it->second.streak < 100000 ? it->second.streak + 1 : it->second.streak;
-                rootCur[key] = cur;
-                if (cur.streak > bestStreak || (cur.streak == bestStreak && cur.streak > 0 && Mag(cur.p) < Mag(bestRel.p))) {
-                    bestStreak = cur.streak; bestK = (int)k; bestRel = cur;
-                }
+            auto rel = [&](size_t k) {
+                const Basis& s0 = cands[k].s;
+                RootRel c;
+                c.p = ToLocal(s0, rb.p - s0.p);
+                c.r = ToLocal(s0, rb.r); c.u = ToLocal(s0, rb.u); c.a = ToLocal(s0, rb.a);
+                return c;
+            };
+
+            RootBind* bound = nullptr;
+            auto bi = rootBind.find(top);
+            if (bi != rootBind.end()) {
+                // Already bound: keep following that bone as long as the root still sits roughly where the script puts it.
+                // (A frame in which the script did not place it, or physics nudged it, must not drop the binding.)
+                int kk = -1;
+                for (size_t k = 0; k < cands.size(); ++k) if (cands[k].bone == bi->second.bone) { kk = (int)k; break; }
+                if (kk >= 0) {
+                    const RootRel c = rel((size_t)kk);
+                    const bool close = Mag(c.p - bi->second.rel.p) < 0.25f &&
+                                       Dot(c.r, bi->second.rel.r) > 0.98f && Dot(c.u, bi->second.rel.u) > 0.98f;
+                    bi->second.missing = close ? 0 : bi->second.missing + 1;
+                } else bi->second.missing++;
+                if (bi->second.missing > 20) rootBind.erase(bi);
+                else bound = &bi->second;
             }
-            if (bestK < 0 || bestStreak < 8) continue;
+
+            if (!bound) {
+                for (size_t k = 0; k < cands.size(); ++k) {
+                    if (!cands[k].bone) continue;
+                    RootRel cur = rel(k);
+                    const unsigned long long key = ((unsigned long long)(uintptr_t)top << 32) | (unsigned)cands[k].bone;
+                    auto it = rootPrev.find(key);
+                    if (it != rootPrev.end() && Mag(cur.p - it->second.p) < 0.03f &&
+                        Dot(cur.r, it->second.r) > 0.9995f && Dot(cur.u, it->second.u) > 0.9995f)
+                        cur.streak = it->second.streak < 100000 ? it->second.streak + 1 : it->second.streak;
+                    rootCur[key] = cur;
+                    if (cur.streak > bestStreak || (cur.streak == bestStreak && cur.streak > 0 && Mag(cur.p) < Mag(bestRel.p))) {
+                        bestStreak = cur.streak; bestK = (int)k; bestRel = cur;
+                    }
+                }
+                if (bestK < 0 || bestStreak < 3) continue;
+                RootBind nb;
+                nb.bone = cands[bestK].bone; nb.rel = bestRel;
+                bound = &(rootBind[top] = nb);
+            }
+
             Basis bn{};
-            if (!GetBoneBasis(pl, cands[bestK].bone, bn)) continue;
-            const CVector off = FromLocal(bn, bestRel.p);
+            if (!GetBoneBasis(pl, bound->bone, bn)) continue;
+            const CVector off = FromLocal(bn, bound->rel.p);
             const CVector np(bn.p.x + off.x, bn.p.y + off.y, bn.p.z + off.z);
             if (Mag(np - rb.p) > 30.0f) continue;
-            top->m_matrix->right = FromLocal(bn, bestRel.r);
-            top->m_matrix->up    = FromLocal(bn, bestRel.u);
-            top->m_matrix->at    = FromLocal(bn, bestRel.a);
+            top->m_matrix->right = FromLocal(bn, bound->rel.r);
+            top->m_matrix->up    = FromLocal(bn, bound->rel.u);
+            top->m_matrix->at    = FromLocal(bn, bound->rel.a);
             top->m_matrix->pos   = np;
             if (top->m_pRwObject) { top->UpdateRwMatrix(); top->UpdateRwFrame(); }
             boneRoots.insert(top);
             stats.boneFollow++;
         }
         rootPrev.swap(rootCur);
+        if (rootBind.size() > 64) rootBind.clear();
     }
 
     // A script rig (EX -> EX2 -> H/M) that is placed relative to the player at script time ends up a frame off from
@@ -1088,6 +1127,19 @@ class AttachSync {
             CVector np(n0.p.x + off.x, n0.p.y + off.y, n0.p.z + off.z);
             const float d = Mag(np - pos);
             if (d > kMaxStep) continue;
+            if (cfgCoronaBias > 0.0f) {
+                // Pull the corona a little toward the camera along the view ray: the screen position does not change, but a
+                // corona that sits just inside a surface (a face) or whose line of sight to the camera grazes the body
+                // stops being hidden when the camera is close.
+                const CVector cp = TheCamera.m_mCameraMatrix.pos;
+                const CVector toCam(cp.x - np.x, cp.y - np.y, cp.z - np.z);
+                const float dist = Mag(toCam);
+                if (dist > 0.05f && dist < 12.0f) {
+                    float b = cfgCoronaBias;
+                    if (b > dist * 0.4f) b = dist * 0.4f;
+                    np.x += toCam.x / dist * b; np.y += toCam.y / dist * b; np.z += toCam.z / dist * b;
+                }
+            }
             unsigned a[24];
             memcpy(a, r.a, sizeof(a));
             a[6] = (unsigned)&np;
@@ -1206,6 +1258,7 @@ class AttachSync {
         LoadCfg();
         bindLogged = 0;
         auto avg = [](double s, unsigned n) { return n ? s / n : 0.0; };
+        auto F = [](unsigned bits) { float f; memcpy(&f, &bits, sizeof(f)); return (double)f; };
         unsigned heatObjs = 0;
         if (auto* op = CPools::ms_pObjectPool)
             for (int i = 0; i < op->m_nSize; ++i) { CObject* o = op->GetAt(i); if (o && o->m_nModelIndex == 3106) heatObjs++; }
@@ -1214,6 +1267,7 @@ class AttachSync {
             "   PED held frames %u seen %u rebuilt %u (global %u, assumed %u) reverted %u learned %u noPose %u calm %u | held object->player %.3f | ped->player pre %.3f post %.3f (max post %.3f) | ped->object pre %.3f post %.3f\n"
             "   PED drawn %u, NOT drawn %u | learned offset %.3f %.3f %.3f | learned axes vs object (want ~1 1 1) %.3f %.3f %.3f\n"
             "   CORONA active at render avg %.2f | at draw avg %.2f | candidates avg %.1f | bound %u (blind %u), shifted %u, re-registered %u | max shift %.3f | registered before PreRender avg %.2f (live ids avg %.2f) | hook recorded avg %.1f, replayed %u, dropped %u\n   SCENE model-3106 objects alive %u | candidates max %u (heat vision on = at least 4) | attached-object chains resynced %u (calls %u; skipped: loop %u, vehicle-root %u, ped-root %u; without render object %u)\n"
+            "   CORONA ARGS sample (script values): radius %.3f farClip %.1f type %u flare %u reflect %u obstacle %u angle %.2f longDist %u nearClip %.2f fadeState %u fadeSpeed %.2f below %u\n"
             "   RIG follow-player corrections %u (avg %.3f, max %.3f) | bone-root follows %u\n"
             "   VIS not-drawn n %u avg cos %.2f avg dist %.2f behind-camera %u flagged-invisible %u | drawn n %u avg cos %.2f avg dist %.2f\n"
             "   RENDER ped multi-pass %u | ped reapplied %u | root resynced %u | root not from task %u | ped early-placed %u | construct-hook calls %u | held offsets %u | forced visible %u | ped-track now %u prev %u rejected %u\n",
@@ -1228,7 +1282,7 @@ class AttachSync {
             haveLearnedLog ? learnedLog.x : 0.0f, haveLearnedLog ? learnedLog.y : 0.0f, haveLearnedLog ? learnedLog.z : 0.0f,
             learnedAxes[0], learnedAxes[1], learnedAxes[2],
             avg(stats.coronaActive, stats.coronaScriptN), avg(stats.coronaDrawSum, stats.drawN), avg(stats.candCount, stats.coronaScriptN),
-            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, cr::dropped, heatObjs, stats.candMax, stats.objChains, stats.chainCalls, stats.chainSkipLoop, stats.chainSkipVeh, stats.chainSkipPed, stats.chainNoRw, stats.rigN, avg(stats.rigDeltaSum, stats.rigN), stats.rigDeltaMax, stats.boneFollow,
+            stats.coronaBound, stats.coronaBlind, stats.coronaShifted, stats.coronaFresh, stats.coronaMax, avg(stats.coronaSnapSum, stats.hookCalls), avg(stats.coronaSnapIdSum, stats.hookCalls), avg(stats.coronaRecSum, stats.hookCalls), stats.coronaReplayed, cr::dropped, heatObjs, stats.candMax, stats.objChains, stats.chainCalls, stats.chainSkipLoop, stats.chainSkipVeh, stats.chainSkipPed, stats.chainNoRw, F(cr::sample[7]), F(cr::sample[8]), cr::sample[9], cr::sample[10], cr::sample[11] & 0xFFu, cr::sample[12] & 0xFFu, F(cr::sample[14]), cr::sample[15] & 0xFFu, F(cr::sample[16]), cr::sample[17] & 0xFFu, F(cr::sample[18]), cr::sample[19] & 0xFFu, stats.rigN, avg(stats.rigDeltaSum, stats.rigN), stats.rigDeltaMax, stats.boneFollow,
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible, stats.pedTrackNow, stats.pedTrackPrev, stats.pedTrackRej);
@@ -1262,7 +1316,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v32 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v33 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
