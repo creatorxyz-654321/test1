@@ -394,7 +394,15 @@ class AttachSync {
             if (!o || !o->m_pAttachedTo) continue;
             CPhysical* top = TopOf(o);
             if (!top || top == (CPhysical*)pl || top->m_nType != ENTITY_TYPE_OBJECT || !top->m_matrix) continue;
-            if (Mag(top->GetPosition() - pb.p) > 5.0f) continue;
+            // A root the script put on a bone sits where that bone was at SCRIPT time. At flight speed that is many
+            // metres behind the player's final position, so measuring only against the final position dropped the
+            // root in most frames (log: bone-root follows in 31 of 187 frames). Near any script-time bone counts too.
+            const CVector tp = top->GetPosition();
+            bool nearBody = Mag(tp - pb.p) <= 5.0f;
+            if (!nearBody)
+                for (const Cand& cd : cands)
+                    if ((cd.bone || cd.player) && Mag(tp - cd.s.p) <= 5.0f) { nearBody = true; break; }
+            if (!nearBody) continue;
             roots.insert(top);
         }
         for (CPhysical* top : roots) {
@@ -413,19 +421,23 @@ class AttachSync {
             };
 
             RootBind* bound = nullptr;
+            bool closeNow = true;
             auto bi = rootBind.find(top);
             if (bi != rootBind.end()) {
-                // Already bound: keep following that bone as long as the root still sits roughly where the script puts it.
-                // (A frame in which the script did not place it, or physics nudged it, must not drop the binding.)
+                // Already bound: the script puts this root on the bone every frame, so its pose relative to the bone is
+                // the same as in the previous frame. The pose measured THIS frame is what gets re-applied (never a stale
+                // one: that tilted rigs which are aimed by a script, e.g. the heat-vision beam). A frame in which the pose
+                // changed is left completely alone, and after a few such frames the binding is dropped.
                 int kk = -1;
                 for (size_t k = 0; k < cands.size(); ++k) if (cands[k].bone == bi->second.bone) { kk = (int)k; break; }
                 if (kk >= 0) {
                     const RootRel c = rel((size_t)kk);
-                    const bool close = Mag(c.p - bi->second.rel.p) < 0.25f &&
-                                       Dot(c.r, bi->second.rel.r) > 0.98f && Dot(c.u, bi->second.rel.u) > 0.98f;
-                    bi->second.missing = close ? 0 : bi->second.missing + 1;
-                } else bi->second.missing++;
-                if (bi->second.missing > 20) rootBind.erase(bi);
+                    closeNow = Mag(c.p - bi->second.rel.p) < 0.02f &&
+                               Dot(c.r, bi->second.rel.r) > 0.99998f && Dot(c.u, bi->second.rel.u) > 0.99998f && Dot(c.a, bi->second.rel.a) > 0.99998f;
+                    if (closeNow) { bi->second.rel = c; bi->second.missing = 0; }
+                    else bi->second.missing++;
+                } else { closeNow = false; bi->second.missing++; }
+                if (bi->second.missing > 3) { rootBind.erase(bi); closeNow = true; }
                 else bound = &bi->second;
             }
 
@@ -435,25 +447,26 @@ class AttachSync {
                     RootRel cur = rel(k);
                     const unsigned long long key = ((unsigned long long)(uintptr_t)top << 32) | (unsigned)cands[k].bone;
                     auto it = rootPrev.find(key);
-                    if (it != rootPrev.end() && Mag(cur.p - it->second.p) < 0.03f &&
-                        Dot(cur.r, it->second.r) > 0.9995f && Dot(cur.u, it->second.u) > 0.9995f)
+                    if (it != rootPrev.end() && Mag(cur.p - it->second.p) < 0.02f &&
+                        Dot(cur.r, it->second.r) > 0.9999f && Dot(cur.u, it->second.u) > 0.9999f)
                         cur.streak = it->second.streak < 100000 ? it->second.streak + 1 : it->second.streak;
                     rootCur[key] = cur;
                     if (cur.streak > bestStreak || (cur.streak == bestStreak && cur.streak > 0 && Mag(cur.p) < Mag(bestRel.p))) {
                         bestStreak = cur.streak; bestK = (int)k; bestRel = cur;
                     }
                 }
-                if (bestK < 0 || bestStreak < 3) continue;
+                if (bestK < 0 || bestStreak < 5) continue;
                 RootBind nb;
                 nb.bone = cands[bestK].bone; nb.rel = bestRel;
                 bound = &(rootBind[top] = nb);
             }
 
+            if (!closeNow) continue;                 // the script changed this root's pose: do not impose anything this frame
             Basis bn{};
             if (!GetBoneBasis(pl, bound->bone, bn)) continue;
             const CVector off = FromLocal(bn, bound->rel.p);
             const CVector np(bn.p.x + off.x, bn.p.y + off.y, bn.p.z + off.z);
-            if (Mag(np - rb.p) > 30.0f) continue;
+            if (Mag(np - rb.p) > 100.0f) continue;
             top->m_matrix->right = FromLocal(bn, bound->rel.r);
             top->m_matrix->up    = FromLocal(bn, bound->rel.u);
             top->m_matrix->at    = FromLocal(bn, bound->rel.a);
@@ -1106,9 +1119,10 @@ class AttachSync {
             // the old 3 cm "streak" is only the fallback. A neighbouring bone or object that drifts a few mm/frame used
             // to tie with the real source and win on distance, which is a visible wobble on a 2.5 cm eye corona.
             // Ties keep last frame's pick so equivalent candidates never flip back and forth.
-            int best = -1, bestTight = 0, bestStreak = 0, nearIdx = -1;
-            bool bestSticky = false;
-            float bestDev = 1e9f, bestM = 1e9f, nearD = cfgBlindRadius;
+            int best = -1, bestTight = 0, nearIdx = -1;
+            int bB = -1, bBTight = 0, bBStreak = 0; bool bBSticky = false; float bBDev = 1e9f, bBM = 1e9f;   // best bone
+            int oB = -1, oBStreak = 0; float oBM = 1e9f;                                                      // best non-bone
+            float nearD = cfgBlindRadius;
             unsigned pickKey = 0; bool havePick = false;
             { auto pk = corPick.find(id); if (pk != corPick.end()) { pickKey = pk->second; havePick = true; } }
             for (size_t k = 0; k < cands.size(); ++k) {
@@ -1129,19 +1143,30 @@ class AttachSync {
                 corCur[key] = cl;
                 if (cl.streak > 0) {
                     const float m = Mag(local);
-                    const int tk = cl.tight >= 2 ? cl.tight : 0;                      // one lucky frame is not proof
-                    const bool sticky = havePick && cands[k].key == pickKey;
-                    bool better;
-                    if (best < 0) better = true;
-                    else if (tk != bestTight) better = tk > bestTight;
-                    else if (cl.streak != bestStreak) better = cl.streak > bestStreak;
-                    else if (sticky != bestSticky) better = sticky;
-                    else if (fabsf(cl.dev - bestDev) > 0.0005f) better = cl.dev < bestDev;
-                    else better = m < bestM;
-                    if (better) { best = (int)k; bestTight = tk; bestStreak = cl.streak; bestSticky = sticky; bestDev = cl.dev; bestM = m; }
+                    if (cands[k].bone) {
+                        // Bones sit a few cm apart and drift slowly against each other, so among bones the exact (4 mm)
+                        // agreement decides; a neighbouring bone must not win on distance.
+                        const int tk = cl.tight >= 2 ? cl.tight : 0;
+                        const bool sticky = havePick && cands[k].key == pickKey;
+                        bool better;
+                        if (bB < 0) better = true;
+                        else if (tk != bBTight) better = tk > bBTight;
+                        else if (cl.streak != bBStreak) better = cl.streak > bBStreak;
+                        else if (sticky != bBSticky) better = sticky;
+                        else if (fabsf(cl.dev - bBDev) > 0.0005f) better = cl.dev < bBDev;
+                        else better = m < bBM;
+                        if (better) { bB = (int)k; bBTight = tk; bBStreak = cl.streak; bBSticky = sticky; bBDev = cl.dev; bBM = m; }
+                    } else if (cl.streak > oBStreak || (cl.streak == oBStreak && m < oBM)) {
+                        // objects and the player: exactly the original rule (longest streak, then closest), which the
+                        // heat-vision rig relies on
+                        oB = (int)k; oBStreak = cl.streak; oBM = m;
+                    }
                 }
                 if (!cands[k].bone && d < nearD) { nearD = d; nearIdx = (int)k; }
             }
+            if (bB >= 0 && oB >= 0) best = (bBStreak > oBStreak || (bBStreak == oBStreak && bBM < oBM)) ? bB : oB;
+            else best = bB >= 0 ? bB : oB;
+            bestTight = (best == bB) ? bBTight : 2;     // for the log only: non-bone picks are not ranked by exactness
             const bool bound = best >= 0;
             int use = bound ? best : (age <= 3 ? nearIdx : -1);   // brand-new id: follow the nearest object until a streak exists
             if (use < 0) { stats.coronaFresh++; continue; }       // not built from any object (a world corona): leave it alone
@@ -1355,7 +1380,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v34 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v35 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
