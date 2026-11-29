@@ -106,10 +106,12 @@ class AttachSync {
     static constexpr float kReapplyPos    = 0.0005f;   // render-time check: matrix drifted from what we set this frame
     static constexpr float kReapplyDot    = 0.99999f;
     static constexpr float kTrackTol      = 0.30f;     // relative-pose change accepted as a real adjustment (not lag)
+    static constexpr float kTightTol      = 0.004f;    // a script-built corona repeats its local offset to within this (4 mm): exact agreement, not just "close"
 
     // AttachSync.ini (next to the .asi), section [AttachSync], reloaded every ~300 frames.
     static inline int   cfgEarlyHook = 1, cfgEarlySector = 1, cfgForceVisible = 1, cfgCoronaBlind = 1, cfgCoronaHook = 1, cfgObjChain = 1, cfgObjKeepRot = 1, cfgPedTrack = 1, cfgRigFollow = 1, cfgBoneCands = 1, cfgBoneFollow = 1;
     static inline float cfgCoronaBias = 0.08f;
+    static inline int   cfgBoundNoObstacle = 1;     // coronas rebased onto the player / a bone / a rig skip the game's line-of-sight test
     static inline int   cfgGrabbedPed = 1, cfgOccupants = 1, cfgGlobalPose = 1, cfgPedAligned = 1, cfgCoronas = 1, cfgRootResync = 1;
     static inline float cfgCoronaRadius = 6.0f, cfgBlindRadius = 12.0f;
     static inline CVector cfgPedOff = CVector(0.0f, -0.2f, -0.15f);
@@ -134,6 +136,7 @@ class AttachSync {
         double rootDist = 0, pedPlayerPre = 0, pedPlayerPost = 0, pedObjPre = 0, pedObjPost = 0;
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
+        unsigned pickBone = 0, pickPlayer = 0, pickObject = 0, pickExact = 0, pickLoose = 0, pickNearest = 0, pickLosOff = 0, pickSwitch = 0;
         unsigned coronaActive = 0, coronaScriptN = 0, coronaBound = 0, coronaShifted = 0, coronaFresh = 0, candCount = 0;
         float coronaMax = 0.0f;
     };
@@ -204,6 +207,7 @@ class AttachSync {
         cfgBoneCands   = GetPrivateProfileIntA("AttachSync", "BoneCandidates", 1, iniPath);
         cfgBoneFollow  = GetPrivateProfileIntA("AttachSync", "BoneFollowRoots", 1, iniPath);
         cr::noObstacleCheck = GetPrivateProfileIntA("AttachSync", "CoronaNoObstacleCheck", 0, iniPath);
+        cfgBoundNoObstacle = GetPrivateProfileIntA("AttachSync", "CoronaBoundNoObstacleCheck", 1, iniPath);
         char buf[96] = {};
         GetPrivateProfileStringA("AttachSync", "CoronaRadius", "6.0", buf, sizeof(buf), iniPath);
         float r = (float)atof(buf);
@@ -1060,8 +1064,9 @@ class AttachSync {
     // (corona id, object) pair therefore keeps a streak of consecutive frames in which the offset stayed constant; any
     // turn resets the streak of every object that is not the real source. The longest streak wins, so a long beam can no
     // longer end up split between different objects.
-    struct CorLocal { CVector local; int streak = 0; };
+    struct CorLocal { CVector local; int streak = 0; int tight = 0; float dev = 0.0f; };
     static inline std::unordered_map<unsigned long long, CorLocal> corPrev, corCur;
+    static inline std::unordered_map<unsigned, unsigned> corPick;                    // corona id -> key of the candidate it was bound to last frame
     static inline std::unordered_map<unsigned, int> corAge;                          // corona id -> frames seen
 
     static void ReplayRecordedCoronas() {
@@ -1096,8 +1101,16 @@ class AttachSync {
             if (seen.insert(id).second) corAge[id]++;
             const int age = corAge[id];
 
-            int best = -1, bestStreak = 0, nearIdx = -1;
-            float bestM = 1e9f, nearD = cfgBlindRadius;
+            // Binding. A corona a script built from a matrix repeats its local offset in that matrix's script-time frame
+            // EXACTLY (float noise only). Candidates are therefore ranked by how long they agreed to within kTightTol;
+            // the old 3 cm "streak" is only the fallback. A neighbouring bone or object that drifts a few mm/frame used
+            // to tie with the real source and win on distance, which is a visible wobble on a 2.5 cm eye corona.
+            // Ties keep last frame's pick so equivalent candidates never flip back and forth.
+            int best = -1, bestTight = 0, bestStreak = 0, nearIdx = -1;
+            bool bestSticky = false;
+            float bestDev = 1e9f, bestM = 1e9f, nearD = cfgBlindRadius;
+            unsigned pickKey = 0; bool havePick = false;
+            { auto pk = corPick.find(id); if (pk != corPick.end()) { pickKey = pk->second; havePick = true; } }
             for (size_t k = 0; k < cands.size(); ++k) {
                 if (!valid[k]) continue;
                 const float d = Mag(pos - cands[k].s.p);
@@ -1108,11 +1121,24 @@ class AttachSync {
                 CorLocal cl;
                 cl.local = local;
                 auto it = corPrev.find(key);
-                if (it != corPrev.end() && Mag(local - it->second.local) < 0.03f) cl.streak = it->second.streak < 100000 ? it->second.streak + 1 : it->second.streak;
+                if (it != corPrev.end()) {
+                    cl.dev = Mag(local - it->second.local);
+                    if (cl.dev < 0.03f) cl.streak = it->second.streak < 100000 ? it->second.streak + 1 : it->second.streak;
+                    if (cl.dev < kTightTol) cl.tight = it->second.tight < 100000 ? it->second.tight + 1 : it->second.tight;
+                }
                 corCur[key] = cl;
                 if (cl.streak > 0) {
                     const float m = Mag(local);
-                    if (cl.streak > bestStreak || (cl.streak == bestStreak && m < bestM)) { best = (int)k; bestStreak = cl.streak; bestM = m; }
+                    const int tk = cl.tight >= 2 ? cl.tight : 0;                      // one lucky frame is not proof
+                    const bool sticky = havePick && cands[k].key == pickKey;
+                    bool better;
+                    if (best < 0) better = true;
+                    else if (tk != bestTight) better = tk > bestTight;
+                    else if (cl.streak != bestStreak) better = cl.streak > bestStreak;
+                    else if (sticky != bestSticky) better = sticky;
+                    else if (fabsf(cl.dev - bestDev) > 0.0005f) better = cl.dev < bestDev;
+                    else better = m < bestM;
+                    if (better) { best = (int)k; bestTight = tk; bestStreak = cl.streak; bestSticky = sticky; bestDev = cl.dev; bestM = m; }
                 }
                 if (!cands[k].bone && d < nearD) { nearD = d; nearIdx = (int)k; }
             }
@@ -1120,6 +1146,13 @@ class AttachSync {
             int use = bound ? best : (age <= 3 ? nearIdx : -1);   // brand-new id: follow the nearest object until a streak exists
             if (use < 0) { stats.coronaFresh++; continue; }       // not built from any object (a world corona): leave it alone
 
+            if (bound) {
+                auto pk = corPick.find(id);
+                if (pk != corPick.end() && pk->second != cands[use].key) stats.pickSwitch++;
+                corPick[id] = cands[use].key;
+                if (bestTight >= 2) stats.pickExact++; else stats.pickLoose++;
+            } else stats.pickNearest++;
+            if (cands[use].bone) stats.pickBone++; else if (cands[use].player) stats.pickPlayer++; else stats.pickObject++;
             const Basis& s0 = cands[use].s;
             const Basis& n0 = now[use];
             const CVector local = ToLocal(s0, pos - s0.p);
@@ -1143,6 +1176,9 @@ class AttachSync {
             unsigned a[24];
             memcpy(a, r.a, sizeof(a));
             a[6] = (unsigned)&np;
+            // A corona that sits on the player (eye, helper object, bone) is occluded by the game's own line-of-sight
+            // test whenever the camera is close or the ray grazes the body, which looks like "disappears when near".
+            if (cfgBoundNoObstacle && a[12]) { a[12] = 0; stats.pickLosOff++; }
             cr::Replay(a);
             stats.coronaReplayed++;
             stats.coronaShifted++;
@@ -1151,6 +1187,7 @@ class AttachSync {
         }
         corPrev.swap(corCur);
         if (corAge.size() > 65536) corAge.clear();
+        if (corPick.size() > 4096) corPick.clear();
     }
 
     // The early placement exists only so the game's visibility scan sees the ped near the player. Once that scan is
@@ -1286,6 +1323,8 @@ class AttachSync {
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible, stats.pedTrackNow, stats.pedTrackPrev, stats.pedTrackRej);
+        Log("   CORONA PICK bone %u player %u object %u | exact(<%.0f mm) %u loose-only %u | new-id nearest %u | candidate switches %u | line-of-sight test removed %u | near-clip override %.2f, camera bias %.2f\n",
+            stats.pickBone, stats.pickPlayer, stats.pickObject, kTightTol * 1000.0f, stats.pickExact, stats.pickLoose, stats.pickNearest, stats.pickSwitch, stats.pickLosOff, cr::nearClip, cfgCoronaBias);
         if (CRegisteredCorona* ca = CCoronas::aCoronas) {          // snapshot of live coronas, to see what the scripts actually register
             CPlayerPed* pl = FindPlayerPed(-1);
             int shown = 0;
@@ -1316,7 +1355,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v33 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
+        Log("AttachSync v34 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
@@ -1330,6 +1369,7 @@ public:
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
             fixedPeds.clear(); prevObjs.clear(); curObjs.clear(); heldOffsets.clear(); visPrev.clear(); visCur.clear();
             cands.clear(); bindings.clear(); prevBasis.clear(); curBasis.clear(); prevLocal.clear(); nextLocal.clear();
+            corPrev.clear(); corCur.clear(); corPick.clear(); corAge.clear(); rootPrev.clear(); rootBind.clear(); rigs.clear();
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
