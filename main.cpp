@@ -126,7 +126,8 @@ class AttachSync {
         float pedPostMax = 0.0f;
         double stepSum = 0; unsigned nStep = 0;
         unsigned coronaActive = 0, coronaScriptN = 0, coronaBound = 0, coronaShifted = 0, coronaFresh = 0, candCount = 0;
-        unsigned eyeBound = 0, eyeStale = 0, eyeSnap = 0;
+        unsigned eyeBound = 0, eyeStale = 0, eyeSnap = 0, coronaSame = 0, timedN = 0, scriptN = 0;
+        double replayMs = 0, frameMs = 0, scriptMs = 0; float replayMax = 0.0f, frameMax = 0.0f;
         float coronaMax = 0.0f;
     };
     static inline Stats stats;
@@ -786,8 +787,10 @@ class AttachSync {
 
     // ======================= frame driver =======================
     static void OnScripts() {
+        const double t0 = NowMs();
         CollectCandidates();   // script-time matrices; coronas are bound to them later, once this frame's registrations exist
         SnapshotBones();       // script-time skeleton of the player, for bone-attached coronas
+        stats.scriptMs += NowMs() - t0; stats.scriptN++;
     }
 
     // After the game's own update, before the visibility scan. The held ped is still where the engine's lagging
@@ -1028,11 +1031,12 @@ class AttachSync {
         CVector np = FromBone(boneN[bb], bLocal);
         const float d = Mag(np - pos);
         if (d > kMaxStep) return false;
+        eyeSticky[id] = frame;
+        if (d < 0.0005f) { stats.coronaSame++; return true; }
         unsigned a[24];
         memcpy(a, r.a, sizeof(a));
         a[6] = (unsigned)&np;
         cr::Replay(a);
-        eyeSticky[id] = frame;
         stats.coronaReplayed++;
         stats.coronaShifted++;
         stats.eyeBound++;
@@ -1047,8 +1051,53 @@ class AttachSync {
     // turn resets the streak of every object that is not the real source. The longest streak wins, so a long beam can no
     // longer end up split between different objects.
     struct CorLocal { CVector local; int streak = 0; };
-    static inline std::unordered_map<unsigned long long, CorLocal> corPrev, corCur;
-    static inline std::unordered_map<unsigned, int> corAge;                          // corona id -> frames seen
+    struct CorAge   { int age = 0; unsigned tick = 0; };
+    static inline std::unordered_map<unsigned, CorAge> corAge;                       // corona id -> frames seen
+    static inline unsigned replayTick = 0;
+
+    // Fixed-size open-addressing table for the per-(corona, candidate) offsets. The heat vision beam registers thousands of
+    // coronas per frame and each one is tested against every candidate; node-based maps made that thousands of allocations
+    // per frame. An entry is valid only when its generation matches the table's, so "clear" is a counter bump.
+    struct CorSlot  { unsigned long long key; float x, y, z; int streak; unsigned gen; };
+    struct CorTable {
+        std::vector<CorSlot> t;
+        unsigned gen;           // no initialisers (static member of the enclosing class): zero until Init()
+        size_t used;
+        static size_t Hash(unsigned long long k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; return (size_t)k; }
+        void Init() { if (t.empty()) { t.assign(32768, CorSlot{ 0ULL, 0.0f, 0.0f, 0.0f, 0, 0u }); gen = 1; used = 0; } }
+        void Next() { gen++; used = 0; }
+        const CorSlot* Find(unsigned long long key) const {
+            const size_t mask = t.size() - 1;
+            size_t i = Hash(key) & mask;
+            for (size_t n = 0; n < t.size(); ++n, i = (i + 1) & mask) {
+                const CorSlot& e = t[i];
+                if (e.gen != gen) return nullptr;
+                if (e.key == key) return &e;
+            }
+            return nullptr;
+        }
+        CorSlot* Put(unsigned long long key) {       // find or insert; null when the table is too full (the entry is simply not kept)
+            const size_t mask = t.size() - 1;
+            size_t i = Hash(key) & mask;
+            for (size_t n = 0; n < t.size(); ++n, i = (i + 1) & mask) {
+                CorSlot& e = t[i];
+                if (e.gen == gen) { if (e.key == key) return &e; continue; }
+                if (used * 10 >= t.size() * 8) return nullptr;
+                e.gen = gen; e.key = key; e.streak = 0; used++;
+                return &e;
+            }
+            return nullptr;
+        }
+        void SwapWith(CorTable& o) { t.swap(o.t); std::swap(gen, o.gen); std::swap(used, o.used); }
+    };
+    static inline CorTable corPrevT, corCurT;
+
+    static double NowMs() {
+        static double inv = 0.0;
+        if (inv == 0.0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); inv = f.QuadPart ? 1000.0 / (double)f.QuadPart : 0.0; }
+        LARGE_INTEGER c; QueryPerformanceCounter(&c);
+        return (double)c.QuadPart * inv;
+    }
 
     static void ReplayRecordedCoronas() {
         if (cr::recs.empty()) return;
@@ -1072,14 +1121,16 @@ class AttachSync {
             valid[k] = 1;
         }
 
-        corCur.clear();
-        std::unordered_set<unsigned> seen;
+        corPrevT.Init(); corCurT.Init();
+        corCurT.Next();
+        replayTick++;
 
         // bone-attached corona support (see EyeBoneCorona); everything here is inert when GlowEyeBoneRebase=0
         const unsigned eyeFrame = (unsigned)CTimer::m_FrameCounter;
         const bool eyeOn = cfgGlowEye && !eyeDisabled && eyeSnapTaken && plr && plr->m_pRwObject;
-        CVector plrPos(0.0f, 0.0f, 0.0f);
+        CVector plrPos(0.0f, 0.0f, 0.0f);       // the player where the scripts saw it: the coronas were built there, not at the final pose
         if (plr) plrPos = plr->GetPosition();
+        for (const Cand& cd : cands) if (cd.player) plrPos = cd.s.p;
         bool playerMoved = false;
         for (size_t k = 0; k < cands.size(); ++k)
             if (cands[k].player && valid[k]) playerMoved = Mag(now[k].p - cands[k].s.p) > 0.02f;
@@ -1094,8 +1145,9 @@ class AttachSync {
             const CVector pos(r.x, r.y, r.z);
             const bool eyeNear = plr && Mag(pos - plrPos) < kEyeRange;
             if (eyeNear) eyeSeenNear = true;
-            if (seen.insert(id).second) corAge[id]++;
-            const int age = corAge[id];
+            CorAge& ca = corAge[id];
+            if (ca.tick != replayTick) { ca.tick = replayTick; ca.age++; }
+            const int age = ca.age;
 
             int best = -1, bestStreak = 0, nearIdx = -1;
             float bestM = 1e9f, nearD = cfgBlindRadius;
@@ -1108,9 +1160,9 @@ class AttachSync {
                 const unsigned long long key = ((unsigned long long)id << 32) | cands[k].key;
                 CorLocal cl;
                 cl.local = local;
-                auto it = corPrev.find(key);
-                if (it != corPrev.end() && Mag(local - it->second.local) < 0.03f) cl.streak = it->second.streak < 100000 ? it->second.streak + 1 : it->second.streak;
-                corCur[key] = cl;
+                if (const CorSlot* ps = corPrevT.Find(key))
+                    if (Mag(local - CVector(ps->x, ps->y, ps->z)) < 0.03f) cl.streak = ps->streak < 100000 ? ps->streak + 1 : ps->streak;
+                if (CorSlot* cs = corCurT.Put(key)) { cs->x = local.x; cs->y = local.y; cs->z = local.z; cs->streak = cl.streak; }
                 if (cl.streak > 0 && !cands[k].player) anyObjStreak = true;
                 if (cl.streak > 0) {
                     const float m = Mag(local);
@@ -1135,6 +1187,7 @@ class AttachSync {
             CVector np(n0.p.x + off.x, n0.p.y + off.y, n0.p.z + off.z);
             const float d = Mag(np - pos);
             if (d > kMaxStep) continue;
+            if (d < 0.0005f) { stats.coronaSame++; continue; }   // already registered exactly there: a second call would change nothing
             unsigned a[24];
             memcpy(a, r.a, sizeof(a));
             a[6] = (unsigned)&np;
@@ -1144,7 +1197,7 @@ class AttachSync {
             if (bound) stats.coronaBound++; else stats.coronaBlind++;
             if (d > stats.coronaMax) stats.coronaMax = d;
         }
-        corPrev.swap(corCur);
+        corPrevT.SwapWith(corCurT);
         eyePrev.swap(eyeCur);
         eyeSnapTaken = false;
         if (eyeSeenNear) eyeNeed = 120;
@@ -1170,6 +1223,7 @@ class AttachSync {
         unsigned f = (unsigned)CTimer::m_FrameCounter;
         if (resyncFrame == f) return;
         resyncFrame = f;
+        const double tFrame0 = NowMs();
         done.clear();
 
         renderedLast.swap(renderedNow);
@@ -1218,13 +1272,16 @@ class AttachSync {
         heldLast = heldNow;
 
         if (cr::hooked) {
+            const double tRep0 = NowMs();
             ReplayRecordedCoronas();
+            { const double dr = NowMs() - tRep0; stats.replayMs += dr; if ((float)dr > stats.replayMax) stats.replayMax = (float)dr; }
             cr::recs.clear();
             cr::recording = true;      // next frame's script / update registrations are captured from here until the pre-visibility hook
         } else {
             BindCoronas();     // render time: every registration of this frame exists now
             ApplyCoronas();
         }
+        { const double df = NowMs() - tFrame0; stats.frameMs += df; stats.timedN++; if ((float)df > stats.frameMax) stats.frameMax = (float)df; }
     }
 
     // Per-entity render hooks. The frame-level fix runs on the first render event; this re-checks each grabbed
@@ -1280,6 +1337,8 @@ class AttachSync {
             stats.ndN, avg(stats.ndCos, stats.ndN), avg(stats.ndDist, stats.ndN), stats.ndBehind, stats.ndInvisible,
             stats.dN, avg(stats.dCos, stats.dN), avg(stats.dDist, stats.dN),
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible, stats.pedTrackNow, stats.pedTrackPrev, stats.pedTrackRej);
+        Log("   TIMING ms per frame: plugin render-time work avg %.3f max %.3f | of which corona replay avg %.3f max %.3f | after-scripts work avg %.3f | replay calls %u, skipped as unchanged %u (over %u frames)\n",
+            avg(stats.frameMs, stats.timedN), stats.frameMax, avg(stats.replayMs, stats.timedN), stats.replayMax, avg(stats.scriptMs, stats.scriptN), stats.coronaReplayed, stats.coronaSame, stats.timedN);
         Log("   GLOWEYE on %d | rebuilt from a bone %u | skeleton looked stale %u | skeleton snapshots %u | frames of need left %d | disabled %d\n", cfgGlowEye, stats.eyeBound, stats.eyeStale, stats.eyeSnap, eyeNeed, (int)eyeDisabled);
         if (CRegisteredCorona* ca = CCoronas::aCoronas) {          // snapshot of live coronas, to see what the scripts actually register
             CPlayerPed* pl = FindPlayerPed(-1);
@@ -1311,7 +1370,7 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v32 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase; bone-attached corona rebase)\n");
+        Log("AttachSync v33 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase; bone-attached corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
@@ -1325,7 +1384,7 @@ public:
             done.clear(); tracks.clear(); heldNow.clear(); heldLast.clear(); renderedNow.clear(); renderedLast.clear();
             fixedPeds.clear(); prevObjs.clear(); curObjs.clear(); heldOffsets.clear(); visPrev.clear(); visCur.clear();
             cands.clear(); bindings.clear(); prevBasis.clear(); curBasis.clear(); prevLocal.clear(); nextLocal.clear();
-            eyePrev.clear(); eyeCur.clear(); eyeSticky.clear(); eyeSnapTaken = false;
+            eyePrev.clear(); eyeCur.clear(); eyeSticky.clear(); eyeSnapTaken = false; corPrevT.t.clear(); corCurT.t.clear(); corPrevT.gen = corCurT.gen = 1; corPrevT.used = corCurT.used = 0;
             Log("shutdown\n");
             if (logFile) { fclose(logFile); logFile = nullptr; }
         };
