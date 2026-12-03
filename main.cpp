@@ -22,6 +22,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cmath>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 using namespace plugin;
 
@@ -35,16 +38,31 @@ namespace cr {
     static unsigned dropped = 0;                        // registrations that did not fit in the capture list
     static const size_t kMaxRecs = 16384;
 
-    static void __cdecl Record(const unsigned* args) {
+    static unsigned long long recCycles = 0, recCalls = 0, tsc0 = 0;   // time spent inside the hook itself (CPU cycles), for the log
+
+    static void RecordBody(const unsigned* args) {
         if (!recording) return;
         if (recs.size() >= kMaxRecs) { dropped++; return; }
         if (args[1] != 0) return;                       // attached to an entity: the game moves it itself
         const float* p = reinterpret_cast<const float*>(args[6]);
-        if (!p || IsBadReadPtr(p, 12)) return;
+        // No IsBadReadPtr here (it is slow and this runs for every corona): the original function reads this same
+        // pointer right after, so a bad one would fault there anyway.
+        if (reinterpret_cast<uintptr_t>(p) < 0x10000u) return;
         Rec r;
         memcpy(r.a, args, sizeof(r.a));
         r.x = p[0]; r.y = p[1]; r.z = p[2];
         recs.push_back(r);
+    }
+
+    static void __cdecl Record(const unsigned* args) {
+#ifdef _MSC_VER
+        const unsigned long long t0 = __rdtsc();
+        RecordBody(args);
+        recCycles += __rdtsc() - t0;
+        recCalls++;
+#else
+        RecordBody(args);
+#endif
     }
 
     // Replaces each call to RegisterCorona: records the arguments, then continues into the original with the stack untouched.
@@ -1054,6 +1072,7 @@ class AttachSync {
     struct CorAge   { int age = 0; unsigned tick = 0; };
     static inline std::unordered_map<unsigned, CorAge> corAge;                       // corona id -> frames seen
     static inline unsigned replayTick = 0;
+    static inline double msBase = 0.0;
 
     // Fixed-size open-addressing table for the per-(corona, candidate) offsets. The heat vision beam registers thousands of
     // coronas per frame and each one is tested against every candidate; node-based maps made that thousands of allocations
@@ -1201,6 +1220,8 @@ class AttachSync {
         eyePrev.swap(eyeCur);
         eyeSnapTaken = false;
         if (eyeSeenNear) eyeNeed = 120;
+        if ((replayTick & 255u) == 0)           // forget ids not seen for a while, so the table cannot grow without bound
+            for (auto it = corAge.begin(); it != corAge.end(); ) { if (replayTick - it->second.tick > 256u) it = corAge.erase(it); else ++it; }
         if (corAge.size() > 65536) corAge.clear();
     }
 
@@ -1339,6 +1360,17 @@ class AttachSync {
             stats.pedMultiPass, stats.pedReapplied, stats.rootResynced, stats.rootFromCache, stats.pedEarly, stats.hookCalls, (unsigned)heldOffsets.size(), stats.pedForcedVisible, stats.pedTrackNow, stats.pedTrackPrev, stats.pedTrackRej);
         Log("   TIMING ms per frame: plugin render-time work avg %.3f max %.3f | of which corona replay avg %.3f max %.3f | after-scripts work avg %.3f | replay calls %u, skipped as unchanged %u (over %u frames)\n",
             avg(stats.frameMs, stats.timedN), stats.frameMax, avg(stats.replayMs, stats.timedN), stats.replayMax, avg(stats.scriptMs, stats.scriptN), stats.coronaReplayed, stats.coronaSame, stats.timedN);
+        {
+            double cps = 0.0;
+#ifdef _MSC_VER
+            const double el = NowMs() - msBase;
+            if (el > 1.0) cps = (double)(__rdtsc() - cr::tsc0) / el;      // CPU cycles per millisecond
+#endif
+            const double recMs = cps > 0.0 ? (double)cr::recCycles / cps : 0.0;
+            Log("   HOOK cost: RegisterCorona hook avg %.3f ms per frame (%llu calls, %llu recorded per frame avg) | corona-age table %u ids\n",
+                avg(recMs, stats.timedN), (unsigned long long)cr::recCalls, (unsigned long long)(stats.timedN ? cr::recCalls / stats.timedN : 0), (unsigned)corAge.size());
+            cr::recCycles = 0; cr::recCalls = 0;
+        }
         Log("   GLOWEYE on %d | rebuilt from a bone %u | skeleton looked stale %u | skeleton snapshots %u | frames of need left %d | disabled %d\n", cfgGlowEye, stats.eyeBound, stats.eyeStale, stats.eyeSnap, eyeNeed, (int)eyeDisabled);
         if (CRegisteredCorona* ca = CCoronas::aCoronas) {          // snapshot of live coronas, to see what the scripts actually register
             CPlayerPed* pl = FindPlayerPed(-1);
@@ -1370,7 +1402,10 @@ public:
         } else strcpy_s(path, "AttachSync.log");
         logFile = fopen(path, "w");
         LoadCfg();
-        Log("AttachSync v33 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase; bone-attached corona rebase)\n");
+#ifdef _MSC_VER
+        cr::tsc0 = __rdtsc(); msBase = NowMs();
+#endif
+        Log("AttachSync v34 loaded (no code patching; vehicle chains; grabbed ped via resolved root; per-render reapply; render-time corona rebase; bone-attached corona rebase)\n");
 
         const bool earlyOk = cfgEarlyHook && InstallEarlyHook();
         if (earlyOk && cfgCoronas && cfgCoronaHook) InstallCoronaHook();
